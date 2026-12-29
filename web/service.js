@@ -1,3 +1,14 @@
+import { finderTables, defaultLocation } from "./finder-schema.js";
+import {
+  branch,
+  inventory,
+  requireRole,
+  checkReview,
+  specs,
+  eligible,
+  stockJoins,
+  branchSql,
+} from "./finder.js";
 import {
   randomBytes,
   pbkdf2Sync,
@@ -92,11 +103,122 @@ export const tables = [
   "expenses",
   "audit",
   "imports",
+  "stock_adjustments",
+  "operation_requests",
+  ...finderTables,
 ];
+const operationTables = {
+  purchase: "purchases",
+  payment: "payments",
+  expense: "expenses",
+  adjustment: "stock_adjustments",
+};
+function fingerprint(body) {
+  return digest(
+    JSON.stringify(body, (_, value) =>
+      value && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(
+            Object.keys(value)
+              .sort()
+              .map((key) => [key, value[key]]),
+          )
+        : value,
+    ),
+  );
+}
+function validateMovement(reason, delta, expiry, created) {
+  assert(
+    ["Damage", "Expiry", "Recount"].includes(reason),
+    "Choose a stock adjustment reason",
+  );
+  assert(
+    Number.isSafeInteger(delta) && delta !== 0 && Math.abs(delta) <= 100000000,
+    "Enter a non-zero whole stock change",
+  );
+  assert(
+    reason === "Recount" || delta < 0,
+    "Damage and expiry can only remove stock",
+  );
+  assert(
+    reason !== "Expiry" || expiry < created.slice(0, 10),
+    "This batch has not expired",
+  );
+}
+function validateStock(data) {
+  const posted = new Set(
+    data.sales.filter((s) => s.status === "Posted").map((s) => s.id),
+  );
+  const quantities = new Map(
+    data.batches.map((b) => [b.id, b.original_quantity]),
+  );
+  const expiry = new Map(data.batches.map((b) => [b.id, b.expiry]));
+  for (const line of data.sale_lines) {
+    if (posted.has(line.sale_id))
+      quantities.set(
+        line.batch_id,
+        quantities.get(line.batch_id) - line.quantity,
+      );
+  }
+  for (const a of data.stock_adjustments) {
+    assert(
+      typeof a.created === "string" && a.operator_name && text(a.note, 500),
+      "Invalid stock adjustment",
+    );
+    date(a.created.slice(0, 10));
+    validateMovement(a.reason, a.delta, expiry.get(a.batch_id), a.created);
+    quantities.set(a.batch_id, quantities.get(a.batch_id) + a.delta);
+  }
+  for (const b of data.batches)
+    assert(
+      Number.isSafeInteger(b.quantity) &&
+        b.quantity >= 0 &&
+        b.quantity === quantities.get(b.id),
+      "Batch quantity does not match stock movements",
+    );
+  const ids = new Map(
+    Object.entries(operationTables).map(([key, table]) => [
+      key,
+      new Set(data[table].map((row) => row.id)),
+    ]),
+  );
+  for (const r of data.operation_requests)
+    assert(
+      ids.get(r.operation)?.has(r.result_id) &&
+        /^[a-zA-Z0-9-]{16,90}$/.test(r.request_key) &&
+        /^[a-f0-9]{64}$/.test(r.fingerprint),
+      "Invalid operation receipt in backup",
+    );
+}
 export function prescription(value) {
   if (value === 1 || /^(yes|true|1)$/i.test(String(value))) return 1;
   if (value === 0 || /^(no|false|0)$/i.test(String(value))) return 0;
   assert(false, "Select prescription required: Yes or No");
+}
+// Read under the history snapshot or the writer lock. Exclude voided sales.
+async function batchBalances(c, id, byProduct) {
+  const list = await rows(
+    c,
+    `SELECT b.*,bc.rack_id,bc.reserved,bc.damaged,bc.disposition,bc.revision,COALESCE(w.branch_id,1) AS branch_id,
+    COALESCE((SELECT SUM(l.quantity) FROM sale_lines l JOIN sales s ON s.id=l.sale_id
+      WHERE l.batch_id=b.id AND s.status='Posted'),0) sold,
+    COALESCE((SELECT SUM(a.delta) FROM stock_adjustments a WHERE a.batch_id=b.id),0) adjusted
+    FROM batches b ${stockJoins} WHERE ${byProduct ? "b.product_id" : "b.id"}=? ORDER BY b.expiry,b.id`,
+    [id],
+  );
+  for (const b of list) {
+    b.sold = Number(b.sold);
+    b.adjusted = Number(b.adjusted);
+    b.expected = b.original_quantity - b.sold + b.adjusted;
+  }
+  return list;
+}
+async function insertGroup(c, statement, values) {
+  const placeholders = "(" + values[0].map(() => "?").join(",") + ")";
+  await rows(
+    c,
+    statement + " VALUES " + values.map(() => placeholders).join(","),
+    values.flat(),
+  );
 }
 export class Service {
   constructor(pool) {
@@ -160,12 +282,93 @@ export class Service {
       user: { id: user.id, username: user.username, role: user.role },
     };
   }
-  async inventory() {
-    return rows(
-      this.pool,
-      `SELECT p.*,COALESCE(SUM(b.quantity),0) stock,COALESCE(SUM(CASE WHEN b.expiry>=? THEN b.quantity ELSE 0 END),0) sellable FROM products p LEFT JOIN batches b ON b.product_id=p.id WHERE p.active=1 GROUP BY p.id ORDER BY p.name`,
-      [day()],
+  async inventory(today = day(), details = false, site = 1) {
+    return inventory(this.pool, today, details, site);
+  }
+  async batchHistory(productId) {
+    const id = integer(productId, 1);
+    return tx(this.pool, async (c) => {
+      const batches = await batchBalances(c, id, true);
+      const adjustments = await rows(
+        c,
+        `SELECT a.*,b.batch FROM stock_adjustments a
+        JOIN batches b ON b.id=a.batch_id WHERE b.product_id=? ORDER BY a.id DESC`,
+        [id],
+      );
+      return { batches, adjustments };
+    });
+  }
+  // Check the request key under the same write lock as the ledger entry.
+  async recordOnce(user, operation, body, apply) {
+    const key = body.request_key;
+    assert(
+      typeof key === "string" && /^[a-zA-Z0-9-]{16,90}$/.test(key),
+      "A unique request key is required",
     );
+    const hash = fingerprint(body);
+    return this.write(user, async (c) => {
+      const [saved] = await rows(
+        c,
+        "SELECT * FROM operation_requests WHERE request_key=?",
+        [key],
+      );
+      if (saved) {
+        assert(
+          saved.operation === operation &&
+            saved.user_id === user.id &&
+            saved.fingerprint === hash,
+          "Request key already used for a different transaction",
+        );
+        return saved.result_id;
+      }
+      const id = await apply(c);
+      await rows(
+        c,
+        "INSERT INTO operation_requests(request_key,operation,user_id,fingerprint,result_id) VALUES(?,?,?,?,?)",
+        [key, operation, user.id, hash, id],
+      );
+      return id;
+    });
+  }
+  async adjust(user, v) {
+    return this.recordOnce(user, "adjustment", v, async (c) => {
+      const id = integer(v.batch_id, 1),
+        expected = integer(v.expected_quantity);
+      const [batch] = await batchBalances(c, id, false);
+      assert(batch, "Unknown batch");
+      assert(
+        batch.quantity === batch.expected,
+        "Stock does not match recorded movements. Review this batch before adjusting.",
+      );
+      assert(
+        batch.quantity === expected,
+        "Stock changed. Reopen Batches and check the count.",
+      );
+      const created = now(),
+        note = text(v.note, 500);
+      assert(note, "Enter a reason for this adjustment");
+      validateMovement(v.reason, v.delta, batch.expiry, created);
+      const quantity = batch.quantity + v.delta;
+      assert(
+        quantity >= Number(batch.reserved || 0) + Number(batch.damaged || 0) &&
+          quantity <= 100000000,
+        "Resulting batch quantity is outside the allowed range",
+      );
+      const result = await rows(
+        c,
+        `INSERT INTO stock_adjustments(created,batch_id,user_id,operator_name,reason,note,delta)
+        VALUES(?,?,?,?,?,?,?)`,
+        [created, id, user.id, user.username, v.reason, note, v.delta],
+      );
+      await rows(c, "UPDATE batches SET quantity=? WHERE id=?", [quantity, id]);
+      await this.audit(
+        c,
+        user,
+        "Stock adjustment",
+        `#${result.insertId} · Batch #${id} · ${v.reason} · ${batch.quantity} → ${quantity}`,
+      );
+      return result.insertId;
+    });
   }
   async product(user, v, c = null) {
     const run = async (db) => {
@@ -203,6 +406,24 @@ export class Service {
             a,
           )
         ).insertId;
+      await rows(
+        db,
+        "INSERT INTO medicine_prices(product_id,price,created) VALUES(?,?,?)",
+        [id, a[4], now()],
+      );
+      if (v.id) {
+        await rows(
+          db,
+          `INSERT INTO medicine_verifications(product_id,user_id,created,source_ref,verified,formula)
+          SELECT product_id,?,?,source_ref,0,formula FROM medicine_verifications WHERE product_id=? ORDER BY id DESC LIMIT 1`,
+          [user.id, now(), id],
+        );
+        await rows(
+          db,
+          "UPDATE substitution_approvals SET status='Invalidated' WHERE (requested_id=? OR replacement_id=?) AND status IN ('Pending','Approved')",
+          [id, id],
+        );
+      }
       await this.audit(db, user, "Save product", id);
       return id;
     };
@@ -275,13 +496,14 @@ export class Service {
         "Account management access required",
       );
       assert(
-        ["Admin", "Cashier", "Manager", "IT"].includes(v.role),
+        ["Admin", "Cashier", "Manager", "IT", "Pharmacist"].includes(v.role),
         "Invalid role",
       );
       assert(v.active === 0 || v.active === 1, "Invalid active status");
       assert(
         user.role === "Admin" ||
-          (target.role !== "Admin" && v.role !== "Admin"),
+          (!["Admin", "Pharmacist"].includes(target.role) &&
+            !["Admin", "Pharmacist"].includes(v.role)),
         "Only Admin can manage Admin access",
       );
       const name = text(v.username, 100);
@@ -328,7 +550,7 @@ export class Service {
     );
   }
   async purchase(user, v) {
-    return this.write(user, async (c) => {
+    return this.recordOnce(user, "purchase", v, async (c) => {
       await this.checkParty(c, v.supplier_id, "Supplier");
       const reference = text(v.reference);
       assert(
@@ -360,7 +582,12 @@ export class Service {
           Number.isSafeInteger(total) && total <= 1e13,
           "Bill total too large",
         );
-        lines.push([pid, batch, expiry, quantity, cost, quantity]);
+        const rack = integer(line.rack_id ?? 1, 1);
+        const [location] = await rows(c, "SELECT id FROM racks WHERE id=?", [
+          rack,
+        ]);
+        assert(location, "Unknown receiving location");
+        lines.push([rack, pid, batch, expiry, quantity, cost, quantity]);
       }
       const paid = money(v.paid);
       assert(paid <= total, "Paid exceeds bill");
@@ -371,12 +598,18 @@ export class Service {
           [now(), v.supplier_id, reference, total, paid],
         )
       ).insertId;
-      for (const l of lines)
-        await rows(
+      for (const [rack, ...l] of lines) {
+        const batch = await rows(
           c,
           "INSERT INTO batches(purchase_id,product_id,batch,expiry,quantity,cost,original_quantity) VALUES(?,?,?,?,?,?,?)",
           [id, ...l],
         );
+        await rows(
+          c,
+          "INSERT INTO batch_controls VALUES(?,?,0,0,'Available',1)",
+          [batch.insertId, rack],
+        );
+      }
       await this.audit(c, user, "Purchase", id);
       return id;
     });
@@ -397,6 +630,9 @@ export class Service {
         assert(existing[0].user_id === user.id, "Invalid request key");
         return existing[0].sale_id;
       }
+      await requireRole(c, user, ["Admin", "Manager", "Cashier", "Pharmacist"]);
+      const site = await branch(c, v.branch_id);
+      const approvals = [];
       const customer = v.customer_id ? integer(v.customer_id, 1) : null;
       if (customer) await this.checkParty(c, customer, "Customer");
       assert(
@@ -406,10 +642,22 @@ export class Service {
       const wanted = new Map();
       for (const l of v.lines) {
         const p = integer(l.product_id, 1);
+        if (l.approval_id != null || l.requested_id != null || l.substitution) {
+          assert(
+            v.lines.filter((x) => Number(x.product_id) === p).length === 1 &&
+              !v.lines.some((x) => Number(x.product_id) === l.requested_id) &&
+              v.lines.filter((x) => x.requested_id === l.requested_id)
+                .length === 1,
+            "Keep approved substitutions on a separate line",
+          );
+          approvals.push(await checkReview(c, user, l, site));
+        }
         wanted.set(p, (wanted.get(p) || 0) + integer(l.quantity, 1));
       }
       let subtotal = 0;
-      const allocations = [];
+      const allocations = [],
+        saleProducts = [];
+      const master = await specs(c, [...wanted.keys()]);
       for (const [pid, q] of [...wanted].sort((a, b) => a[0] - b[0])) {
         const [p] = await rows(
           c,
@@ -417,11 +665,29 @@ export class Service {
           [pid],
         );
         assert(p, "Unknown medicine");
+        const spec = master.get(pid);
+        saleProducts.push([
+          pid,
+          p.sku,
+          p.name,
+          p.brand,
+          spec?.verified ? spec.formula : null,
+          spec?.verified ? spec.composition : null,
+        ]);
+        for (const line of v.lines.filter(
+          (l) => Number(l.product_id) === pid,
+        )) {
+          if (line.expected_price !== undefined)
+            assert(
+              line.expected_price === p.price,
+              "Price changed. Refresh the cart.",
+            );
+        }
         let left = q;
         for (const b of await rows(
           c,
-          "SELECT * FROM batches WHERE product_id=? AND expiry>=? AND quantity>0 ORDER BY expiry,id FOR UPDATE",
-          [pid, day()],
+          `SELECT b.id,b.cost,${eligible} quantity FROM batches b ${stockJoins} WHERE b.product_id=? AND b.expiry>=? AND ${eligible}>0 AND ${branchSql}=? ORDER BY b.expiry,b.id FOR UPDATE`,
+          [pid, day(), site],
         )) {
           const take = Math.min(left, b.quantity);
           allocations.push([b.id, take, p.price, b.cost]);
@@ -456,6 +722,18 @@ export class Service {
           [now(), user.id, customer, subtotal, discount, total, paid],
         )
       ).insertId;
+      await rows(c, "INSERT INTO sale_branches VALUES(?,?)", [id, site]);
+      for (const fields of saleProducts)
+        await rows(c, "INSERT INTO sale_medicines VALUES(?,?,?,?,?,?,?)", [
+          id,
+          ...fields,
+        ]);
+      for (const approval of approvals)
+        await rows(
+          c,
+          "UPDATE substitution_approvals SET status='Dispensed',sale_id=? WHERE id=?",
+          [id, approval],
+        );
       for (const [batch, q, price, cost] of allocations) {
         await rows(c, "UPDATE batches SET quantity=quantity-? WHERE id=?", [
           q,
@@ -493,37 +771,57 @@ export class Service {
     return Number(r.owed) - Number(paid.paid);
   }
   async parties() {
-    const list = await rows(this.pool, "SELECT * FROM parties ORDER BY name");
-    for (const p of list) p.balance = await this.balance(this.pool, p.id);
+    // Aggregate each ledger before joining so multiple payments never multiply invoices.
+    const list = await rows(
+      this.pool,
+      `SELECT p.*,
+        (CASE WHEN p.kind='Customer' THEN COALESCE(s.owed,0)
+              ELSE COALESCE(v.owed,0) END) - COALESCE(m.paid,0) AS balance
+       FROM parties p
+       LEFT JOIN (
+         SELECT customer_id, SUM(total-paid) AS owed FROM sales
+         WHERE status='Posted' AND customer_id IS NOT NULL GROUP BY customer_id
+       ) s ON s.customer_id=p.id
+       LEFT JOIN (
+         SELECT supplier_id, SUM(total-paid) AS owed FROM purchases GROUP BY supplier_id
+       ) v ON v.supplier_id=p.id
+       LEFT JOIN (
+         SELECT party_id, SUM(amount) AS paid FROM payments GROUP BY party_id
+       ) m ON m.party_id=p.id
+       ORDER BY p.name, p.id`,
+    );
+    for (const party of list) party.balance = Number(party.balance);
     return list;
   }
   async payment(user, v) {
-    return this.write(user, async (c) => {
+    return this.recordOnce(user, "payment", v, async (c) => {
       const id = integer(v.party_id, 1),
         amount = money(v.amount);
       assert(
         amount > 0 && amount <= (await this.balance(c, id)),
         "Payment must be positive and no more than the balance",
       );
-      await rows(
+      const result = await rows(
         c,
         "INSERT INTO payments(created,party_id,amount,note) VALUES(?,?,?,?)",
         [now(), id, amount, text(v.note || "", 1000)],
       );
       await this.audit(c, user, "Payment", id);
+      return result.insertId;
     });
   }
   async expense(user, v) {
     const amount = money(v.amount),
       category = text(v.category, 100);
     assert(amount > 0 && category, "Category and positive amount required");
-    return this.write(user, async (c) => {
-      await rows(
+    return this.recordOnce(user, "expense", v, async (c) => {
+      const result = await rows(
         c,
         "INSERT INTO expenses(created,category,note,amount) VALUES(?,?,?,?)",
         [now(), category, text(v.note || "", 1000), amount],
       );
       await this.audit(c, user, "Expense", category);
+      return result.insertId;
     });
   }
   async void(user, id) {
@@ -729,14 +1027,81 @@ export class Service {
           .length,
         "This workbook was already imported",
       );
-      for (const v of list) {
-        const [p] = await rows(c, "SELECT * FROM products WHERE sku=?", [
-          v.sku,
-        ]);
-        let pid = p?.id;
-        if (p) {
+      // Bound statement size and keep the write lock across the entire workbook.
+      for (let i = 0; i < list.length; i += 200) {
+        const group = list.slice(i, i + 200);
+        const unique = new Map(group.map((v) => [v.sku, v]));
+        const skus = [...unique.keys()];
+        const lookup = async () => {
+          const products = await rows(
+            c,
+            `SELECT * FROM products WHERE sku IN (${skus.map(() => "?").join(",")})`,
+            skus,
+          );
+          const map = new Map(products.map((p) => [p.sku, p]));
+          // MySQL collations may match a differently spelled existing SKU.
+          if (products.some((p) => !unique.has(p.sku))) {
+            for (const sku of skus)
+              if (!map.has(sku)) {
+                const [match] = await rows(
+                  c,
+                  "SELECT * FROM products WHERE sku=?",
+                  [sku],
+                );
+                if (match) map.set(sku, match);
+              }
+          }
+          return map;
+        };
+        let products = await lookup();
+        const added = skus.filter((sku) => !products.has(sku));
+        if (added.length) {
+          await insertGroup(
+            c,
+            "INSERT INTO products(sku,name,barcode,category,price,reorder,brand,prescription,variant)",
+            added.map((sku) => {
+              const v = unique.get(sku);
+              return [
+                sku,
+                v.name,
+                v.barcode || null,
+                v.category,
+                money(v.price),
+                integer(v.reorder),
+                v.brand,
+                v.prescription,
+                v.variant,
+              ];
+            }),
+          );
+          // Resolve real IDs instead of assuming consecutive auto-increment values.
+          products = await lookup();
+          const created = now();
+          await insertGroup(
+            c,
+            "INSERT INTO medicine_prices(product_id,price,created)",
+            added.map((sku) => [
+              products.get(sku).id,
+              products.get(sku).price,
+              created,
+            ]),
+          );
+          await insertGroup(
+            c,
+            "INSERT INTO audit(created,user_id,action,detail)",
+            added.map((sku) => [
+              created,
+              user.id,
+              "Save product",
+              String(products.get(sku).id),
+            ]),
+          );
+        }
+        const batches = group.map((v) => {
+          const p = products.get(v.sku);
           assert(
-            p.name === v.name &&
+            p &&
+              p.name === v.name &&
               p.price === money(v.price) &&
               (p.barcode || "") === v.barcode &&
               p.category === v.category &&
@@ -746,18 +1111,13 @@ export class Service {
               p.variant === v.variant,
             "Existing medicine differs from workbook: " + v.sku,
           );
-        } else pid = await this.product(user, v, c);
-        await rows(
+          const quantity = integer(v.quantity, 1);
+          return [p.id, v.batch, v.expiry, quantity, money(v.cost), quantity];
+        });
+        await insertGroup(
           c,
-          "INSERT INTO batches(product_id,purchase_id,batch,expiry,quantity,cost,original_quantity) VALUES(?,NULL,?,?,?,?,?)",
-          [
-            pid,
-            v.batch,
-            v.expiry,
-            integer(v.quantity, 1),
-            money(v.cost),
-            integer(v.quantity, 1),
-          ],
+          "INSERT INTO batches(product_id,batch,expiry,quantity,cost,original_quantity)",
+          batches,
         );
       }
       await rows(
@@ -773,7 +1133,7 @@ export class Service {
     const data = {};
     for (const table of tables)
       data[table] = await rows(c, `SELECT * FROM \`${table}\``);
-    return { format: "pharmacy-web", version: 2, created: now(), data };
+    return { format: "pharmacy-web", version: 4, created: now(), data };
   }
   async backup(user) {
     return this.write(user, async (c) => {
@@ -789,7 +1149,7 @@ export class Service {
     assert(verify(password, u.password), "Current password required");
     assert(
       backup?.format === "pharmacy-web" &&
-        [1, 2].includes(backup.version) &&
+        [1, 2, 3, 4].includes(backup.version) &&
         backup.data,
       "Unsupported web backup",
     );
@@ -799,6 +1159,11 @@ export class Service {
       for (const p of backup.data.products || [])
         Object.assign(p, { brand: "", prescription: null, variant: "" });
       for (const p of backup.data.parties || []) p.active = 1;
+    }
+    if (backup.version < 4) for (const t of finderTables) backup.data[t] = [];
+    if (backup.version < 3) {
+      backup.data.stock_adjustments = [];
+      backup.data.operation_requests = [];
     }
     for (const table of tables)
       assert(
@@ -815,12 +1180,16 @@ export class Service {
         /^[a-f0-9]{32}:[a-f0-9]{64}$/.test(u.password),
         "Invalid account password hash in backup",
       );
-    for (const b of backup.data.batches)
+    validateStock(backup.data);
+    const balances = new Map(
+      backup.data.batches.map((b) => [b.id, b.quantity]),
+    );
+    for (const b of backup.data.batch_controls)
       assert(
-        Number.isSafeInteger(b.quantity) &&
-          b.quantity >= 0 &&
-          b.quantity <= b.original_quantity,
-        "Invalid batch quantity in backup",
+        b.reserved >= 0 &&
+          b.damaged >= 0 &&
+          b.reserved + b.damaged <= balances.get(b.batch_id),
+        "Invalid blocked stock",
       );
     const saleTotals = new Map(),
       purchaseTotals = new Map();
@@ -883,6 +1252,11 @@ export class Service {
             cols.map((k) => row[k]),
           );
         }
+      await defaultLocation(c);
+      await rows(
+        c,
+        "UPDATE substitution_approvals SET status='Invalidated' WHERE status IN ('Pending','Approved')",
+      );
       await this.audit(
         c,
         null,

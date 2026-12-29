@@ -37,6 +37,10 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      - name: Pin the MySQL test server public key
+        run: |
+          docker exec "${{ job.services.mysql.id }}" cat /var/lib/mysql/public_key.pem > "$RUNNER_TEMP/mysql-public.pem"
+          echo "DB_SERVER_PUBLIC_KEY_PATH=$RUNNER_TEMP/mysql-public.pem" >> "$GITHUB_ENV"
       - name: Run Node and MySQL tests
         shell: bash
         run: |

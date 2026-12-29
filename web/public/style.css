@@ -727,3 +727,351 @@ td:first-child {
     width: 80px;
   }
 }
+
+.shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 20px;
+  font-size: 13px;
+}
+kbd {
+  display: inline-block;
+  font:
+    600 12px "Segoe UI",
+    Arial,
+    sans-serif;
+  padding: 3px 6px;
+  margin-right: 3px;
+  color: var(--green);
+  border: 1px solid #cad5c6;
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: white;
+}
+.stock-alerts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0 0 24px;
+}
+.stock-alerts button {
+  align-items: flex-start;
+  flex-direction: column;
+  text-align: left;
+  font-size: 14px;
+  padding: 14px 18px;
+}
+.stock-alerts strong {
+  font-size: 26px;
+  font-variant-numeric: tabular-nums;
+}
+.stock-alerts [aria-pressed="true"] {
+  color: white;
+  background: var(--green);
+}
+.search input {
+  margin-top: 6px;
+}
+@media (max-width: 850px) {
+  .stock-alerts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .stock-alerts button {
+    padding: 12px;
+  }
+}
+@media (max-width: 760px) {
+  .shortcuts {
+    display: none;
+  }
+}
+
+@media (min-width: 761px) {
+  header {
+    height: 78px;
+    padding-block: 10px;
+  }
+  nav {
+    padding-block: 7px;
+  }
+  .workspace {
+    padding-top: 20px;
+  }
+  .intro {
+    margin-bottom: 18px;
+  }
+  .intro:has(.shortcuts) > div:first-child {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+  }
+  .intro:has(.shortcuts) h1 {
+    font-size: 28px;
+    white-space: nowrap;
+    margin: 0;
+  }
+  .cart {
+    gap: 10px;
+  }
+  .payment {
+    gap: 8px;
+  }
+  .cart .primary {
+    padding: 12px;
+  }
+  .cart-line {
+    padding: 10px 0;
+  }
+}
+
+dialog.batch-history {
+  width: 1000px;
+  overflow-wrap: anywhere;
+}
+.batch-history h2 {
+  min-width: 0;
+}
+.batch-history table {
+  min-width: 660px;
+}
+#stock-change {
+  font-weight: 600;
+  color: var(--green);
+}
+.form-grid[inert] {
+  opacity: 0.7;
+}
+
+/* Medicine finder, pharmacist queue and branch stock */
+.finder-filters,
+.finder-inline,
+.finder-tools,
+.quick-find,
+.compare-head,
+.finder-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.finder-inline,
+.finder-filters {
+  align-items: end;
+  margin: 12px 0;
+}
+.finder-inline label,
+.finder-filters label {
+  min-width: 85px;
+  flex: 1 1 108px;
+}
+.finder-check {
+  display: flex;
+  gap: 6px;
+  min-height: 40px;
+}
+.finder-check input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--green);
+}
+.finder-tools,
+.quick-find {
+  margin: 10px 0;
+}
+.quick-find {
+  font-size: 13px;
+  color: #486451;
+}
+.quick-find button {
+  max-width: 150px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  display: block;
+  padding: 5px 9px;
+  background: #eef4e9;
+  font-size: 12px;
+}
+.info,
+.compare-link {
+  background: #e9f3ff;
+  color: #114f96;
+  border-color: #bbd6ee;
+}
+.info:hover,
+.compare-link:hover {
+  background: #d6ebff;
+}
+.compare-link {
+  margin-top: 7px;
+  padding: 5px 10px;
+  font-size: 13px;
+}
+.indicator {
+  display: inline-block;
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: 6px;
+  padding: 5px 7px;
+  line-height: 1.35;
+}
+.ready {
+  background: #def4e9;
+  color: #146641;
+}
+.low,
+.near {
+  background: #fff0c7;
+  color: #835100;
+}
+.blocked {
+  background: #ffe4df;
+  color: #992e25;
+  padding: 5px 7px;
+  border-radius: 6px;
+}
+.finder-card,
+.comparison {
+  padding: 16px;
+  margin: 12px 0;
+  background: white;
+  border: 1px solid #d4e2db;
+  border-radius: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.compare-head {
+  justify-content: space-between;
+}
+.compare-head h3,
+.compare-row p {
+  margin: 0;
+}
+.caution {
+  background: #f2f6fd;
+  border-left: 3px solid #4b8fc5;
+  padding: 10px;
+  color: #16436d;
+  font-size: 14px;
+}
+#compare-list {
+  max-height: 65vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.compare-row {
+  display: grid;
+  gap: 8px;
+  background: white;
+  padding: 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+  line-height: 1.4;
+}
+.compare-row button {
+  justify-self: start;
+}
+.compare-row.pinned {
+  position: sticky;
+  top: 0;
+  background: #eff7f1;
+  z-index: 1;
+  border-left: 4px solid var(--green);
+  max-height: 30vh;
+  overflow: auto;
+}
+#review-request:not(:empty) {
+  padding: 12px;
+  background: #edf6ff;
+}
+.mapping {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+.finder-card .table-wrap,
+#medicines .table-wrap {
+  max-height: 66vh;
+}
+.finder-card th,
+#medicines th,
+.batch-history th {
+  position: sticky;
+  top: 0;
+  background: #edf5ef;
+  z-index: 1;
+}
+.drill {
+  padding: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.drill summary {
+  cursor: pointer;
+}
+.drill strong {
+  float: right;
+  color: var(--green);
+}
+.finder-card input[type="file"] {
+  max-width: 420px;
+}
+.finder-card label {
+  margin: 10px 0;
+}
+.finder-card th,
+.finder-card td {
+  padding: 10px;
+}
+nav button {
+  padding-inline: 14px;
+}
+@media (min-width: 761px) and (max-width: 1100px) {
+  .counter {
+    grid-template-columns: minmax(0, 1.3fr) minmax(310px, 1fr);
+    gap: 15px;
+  }
+  #medicines table {
+    min-width: 530px;
+  }
+}
+@media (max-width: 760px) {
+  .finder-card,
+  .comparison {
+    padding: 10px;
+  }
+  #medicines td:nth-child(2)::before {
+    content: "";
+  }
+  .compare-row {
+    padding: 10px;
+  }
+  .finder-tools button,
+  .compare-link {
+    min-height: 42px;
+  }
+  .counter:has(.comparison) #mobile-cart-link {
+    display: inline-flex !important;
+  }
+}
+/* Leave the review action in reach on shorter counter displays. */
+#compare-list .compare-row {
+  gap: 5px;
+  padding: 10px 12px;
+}
+#compare-list button {
+  min-height: 40px;
+}
+#compare-list [data-original]:disabled {
+  display: none;
+}
+#medicines .indicator {
+  min-width: 96px;
+  overflow-wrap: normal;
+}
+@media (max-width: 1100px) {
+  #medicines td,
+  #medicines th {
+    padding: 9px 6px;
+  }
+}

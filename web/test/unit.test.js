@@ -180,3 +180,39 @@ test("Excel import accepts prefixed SpreadsheetML and reports unreadable files",
     /Document types/,
   );
 });
+
+test("Stock alerts use numeric SQL aggregates and keep zero counts", async () => {
+  const { inventorySummary } = await import("../public/inventory.js");
+  const summary = inventorySummary([
+    {
+      id: 1,
+      sellable: "9",
+      reorder: 9,
+      expired: "2",
+      expiring: "4",
+      next_expiry: "2027-01-01",
+    },
+    {
+      id: 2,
+      sellable: "0",
+      reorder: 0,
+      expired: "0",
+      expiring: "0",
+      next_expiry: null,
+    },
+  ]);
+  assert.deepEqual(summary.get(1), {
+    low: true,
+    out: false,
+    expired: 2,
+    expiry: 4,
+    next: "2027-01-01",
+  });
+  assert.deepEqual(summary.get(2), {
+    low: true,
+    out: true,
+    expired: 0,
+    expiry: 0,
+    next: null,
+  });
+});

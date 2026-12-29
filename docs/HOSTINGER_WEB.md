@@ -1,6 +1,6 @@
-# Current release: Pharmacy Web 1.1
+# Pharmacy Web 1.2
 
-See [PRODUCTION_1_1.md](PRODUCTION_1_1.md) for the current role matrix, product fields, import format, lifecycle actions and migration procedure; it supersedes older two-role examples below.
+Read the [medicine finder and migration guide](SMART_MEDICINE_FINDER.md) for the counter, verification, pharmacist reviews, inventory controls and reports. The [1.1 release notes](PRODUCTION_1_1.md) describe earlier changes.
 
 # Pharmacy Web — Hostinger deployment and operation
 
@@ -21,6 +21,7 @@ Web technology: Node.js 22 or 24, Express 5, MySQL/MariaDB InnoDB through mysql2
 | `APP_URL` | Your exact HTTPS website origin, e.g. `https://pharmacy.example.com` (no path) |
 | `DB_HOST` | `127.0.0.1` for Hostinger's local MySQL service |
 | `DB_PORT` | `3306` |
+| `DB_SERVER_PUBLIC_KEY_PATH` | For local MySQL 8 with caching_sha2_password, set the absolute path to the server’s public_key.pem supplied by the database administrator. Refresh it on key rotation. This authenticates the password exchange only. Use a private local database connection. |
 | `DB_USER` | Full database username from hPanel |
 | `DB_PASSWORD` | That database user's password |
 | `DB_NAME` | Full dedicated database name from hPanel |
@@ -41,19 +42,27 @@ Official Hostinger references:
 - https://www.hostinger.com/support/how-to-add-environment-variables-during-node-js-application-deployment/
 
 ## Daily operation
-- **Stock:** create medicines and unit sale prices, or download the opening-inventory template. All quantities are whole sale units; use the same tablet/strip/unit basis for purchase and sale prices.
-- **Suppliers / Purchases:** create supplier, add multiple dated batches to a vendor bill, enter the paid amount, save and print the A4 bill. Saving updates inventory and payables atomically.
-- **Counter:** type a medicine or scan an exact barcode/SKU and press Enter; Add, edit quantities, select a customer when granting credit, enter discount and cash received. Complete sale uses current server prices and earliest unexpired batches. Excess tender is change; only applied payment is stored. F2 focuses search and F5 submits. Sales provides receipt reprints.
-- **Customers / Suppliers:** record subsequent collections/vendor payments and print statements. Payments cannot exceed the outstanding balance. Admin manages payments; Cashier can add customers and sell.
-- **Sales:** last 200 records; Cashier sees their own sales. Admin can cancel an entire posted same-day sale if subsequent payments do not prevent cancellation. No partial/historical returns workflow is claimed.
+- **Stock** shows four counts that filter the medicine list. Counts overlap. A medicine with no sellable units also counts as low stock. The expiry column shows the next sellable expiry and the number of units expiring within 90 days or already expired. Use the same whole unit for purchase and sale prices.
+- **Suppliers and Purchases** let you create a supplier and add dated batches to a vendor bill. Enter the amount paid, save the bill and print it on A4. Saving updates inventory and payables together.
+- **Counter** accepts formula, salt, strength, manufacturer, medicine name, SKU and barcode searches. F6 opens comparison. Press Enter to add an item. Edit quantities, choose a customer for credit, then enter any discount and cash received. Checkout uses current server prices and the earliest unexpired batches. The system records the applied payment and displays excess cash as change. F2 returns to search from Counter or Sales. F3 selects cash received. F4 fills exact cash. F5 submits a valid checkout. Clearing the cart or removing the last item resets the customer, discount and cash.
+- **Customers and Suppliers** show balances and printable statements. Admins and Managers can record payments up to the outstanding amount. Cashiers can add customers and sell.
+- **Sales** lists the latest 200 records and offers receipt reprints. Cashiers see their own sales. Admins and Managers can cancel a whole sale on the same day if subsequent payments allow it. Partial and historical returns are unavailable.
 - **Expenses / Reports:** record expenses and run date-range revenue, cost of goods, operating-result and cash-movement reports. Figures use PKR paisa integers; Pakistan calendar dates are used server-side.
-- **Administration:** change company logo/name/contact/footer, create Admin/Cashier users, download/restore backups and review recent audit activity. Changing one's password signs out all of that user's sessions. Sessions expire after eight hours and persist in MySQL across server restarts.
+- **Administration** lets authorized users update the company profile, manage accounts, download backups and review recent activity. Only Admins can manage other Admins or restore backups. Changing one's password signs out all of that user's sessions. Sessions expire after eight hours and persist in MySQL across server restarts.
+
+## Safe retries and stock corrections
+
+If a vendor bill, payment, expense or adjustment shows **Save not confirmed**, keep the dialog open and choose **Retry same save**. The browser resends the frozen values with the original request key. Closing the dialog, reloading the page or starting a new form loses that pending request. Check the affected records before re-entering a transaction.
+
+Admins and Managers can open **Stock → Batches → Adjust**. Choose Damage or Expiry and enter the number removed. Expiry is available after the expiry date. For a recount, enter the physical count, including zero if the shelf is empty. Review the new quantity and signed change, enter an explanatory note and choose **Record adjustment**. If someone changed stock while the dialog was open, reopen Batches and count again.
+
+Batches shows the original quantity, posted sales, net adjustments and remaining units. Cancelled sales do not reduce stock. If the calculated quantity differs from on-hand units, adjustments are blocked pending review. Corrections remain in batch history and backups. An adjustment does not revise the purchase amount or book a financial write-off.
 
 ## Printer behavior
 Receipts support 58 mm, 80 mm and A4 browser layouts. Vendor bills, statements and reports use A4. Use **Print / Save PDF** and choose the matching paper size in the browser and installed printer driver. Browser security requires the user's print dialog; silent Windows native printing is a desktop-only feature. No remote host can directly control a customer's USB printer. Actual thermal roll margins/height, A4 output and barcode scanner hardware require device acceptance checks.
 
 ## Excel opening inventory
-Use the web template, not a renamed desktop workbook. Columns in order: `sku, name, barcode, category, price, reorder, batch, expiry, quantity, cost`. Prices/costs are PKR decimal strings/numbers with at most two decimals, dates `YYYY-MM-DD`, quantities/reorder whole numbers. Upload `.xlsx` up to 5 MB / 5,000 data rows, validate/preview, then explicitly Apply. Formula cells and expired stock are rejected. Identical workbook bytes cannot be applied twice; importing changed files again can add new batches, so operators must check contents carefully. Existing SKUs must match catalogue fields. Imports do not load transaction history or opening party balances.
+Use the web template with these columns in order. Keep the header row as `sku, name, barcode, category, price, reorder, batch, expiry, quantity, cost, brand, prescription, variant`. Enter the brand and a Yes or No prescription flag. The variant may be blank. Use up to two decimal places for PKR prices and costs, `YYYY-MM-DD` for dates and whole numbers for quantities and reorder levels. Upload `.xlsx` up to 5 MB / 5,000 data rows, validate/preview, then explicitly Apply. Formula cells and expired stock are rejected. Identical workbook bytes cannot be applied twice. Importing changed files again can add new batches, so operators must check contents carefully. Existing SKUs must match catalogue fields. Imports do not load transaction history or opening party balances.
 
 ## Backups, restore and redeployment
 Business data, logos, sessions and audit records are in MySQL, outside the source checkout. Keep the same database variables during redeployment; never drop/reset the production database to update code.
@@ -71,13 +80,20 @@ The Windows SQLite database and web MySQL database are **separate**. They do not
 - Browser templates escape business text. Logos are size/pixel-limited, decoded, resized and re-encoded as PNG; external logo URLs/SVG uploads are not accepted.
 - Run one application instance for in-memory login rate-limit consistency; sessions and accounting transactions themselves are database-backed. Add a shared rate-limit store before scaling to multiple independent instances.
 - Keep pinned dependencies and lockfile; run `npm ci`, `npm run build`, `npm test`, `npm audit`. Run full tests with a dedicated MySQL database name ending `_test` and `RUN_DB_TESTS=1`. Tests erase that test database's application tables, never run against production.
-- Database schema version is `web_meta.version=2`; version 1 is upgraded additively with a safety snapshot. See [production 1.1 changes](PRODUCTION_1_1.md) for current roles, fields, migration and compatibility details. Future changes need explicit tested migrations. Existing installations are never auto-reset.
+- Version 4 adds the medicine finder tables, pharmacist role, sale snapshots and branch stock controls. Populated databases on versions 1–3 receive a safety snapshot. See the [upgrade procedure](SMART_MEDICINE_FINDER.md#safe-rollout).
+- Schema version 3 adds `stock_adjustments` and `operation_requests`. On startup, populated v1 and v2 databases receive a safety snapshot before the version update. Make an independent backup before upgrading, stop older workers and reload all browser tabs after deployment. Old clients without request keys cannot post bills, payments or expenses. Version 3 restores accept v1 and v2 backups with empty adjustment and retry histories. Do not run an older app against a v3 database.
 - `web/service.js`: business transaction logic. `web/db.js`: schema and connection boundary. `server.js`: authentication, routes and deployment entry. `web/public/`: responsive UI/print controls. `web/printing.js`: escaped documents. `web/test/`: Node tests. `web/browser/`: browser acceptance checks. `.github/workflows/test-web.yml`: MySQL integration and browser CI.
 
 ## Scope and acceptance limits
-Hosted app requires internet; offline Windows operation remains available in the desktop release. Multi-user browser access shares one pharmacy database (not separate tenants). There is no offline sync, pack conversion, tax/FBR integration, prescription register, partial returns or purchase amendments. Prices are generic PKR amounts. List views show the latest 200 sales, vendor bills and expenses, latest 100 audit events; date-range reports include all matching database records. Physical printers, production Hostinger runtime, clean Windows devices and customer acceptance must be verified after deployment; a GitHub CI result does not claim those checks.
+Hosted app requires internet; offline Windows operation remains available in the desktop release. Multi-user browser access shares one pharmacy database (not separate tenants). There is no offline sync, tax/FBR integration, prescription register, partial returns or purchase amendments. Prices are generic PKR amounts. List views show the latest 200 sales, vendor bills and expenses, latest 100 audit events; date-range reports include all matching database records. Physical printers, production Hostinger runtime, clean Windows devices and customer acceptance must be verified after deployment; a GitHub CI result does not claim those checks.
 
 ## API map for later changes
+
+Send a fresh UUID in `request_key` for each new purchase, payment, expense or adjustment. Retry the same operation with the original key and identical JSON values. Successful writes return the record ID. Reusing a key with a different user, operation or payload fails.
+
+`POST /api/adjustments` accepts `batch_id`, `expected_quantity`, signed integer `delta`, `reason` (Damage, Expiry or Recount), `note` and `request_key`. For a recount, the browser converts the physical count into the signed difference. The server checks it against the current batch.
+
+
 All mutation routes accept JSON; after login they also require the session cookie, exact `APP_URL` Origin and `X-CSRF-Token`. Money sent to the API is a PKR decimal string; stored/returned monetary values are integer paisa. Browser requests use `web/public/app.js`'s `api()` helper. No arbitrary SQL/query endpoint is exposed.
 
 | Routes | Access / purpose |
@@ -88,7 +104,8 @@ All mutation routes accept JSON; after login they also require the session cooki
 | `GET /api/state` | Role-filtered UI data; no password hashes or session tokens |
 | `POST /api/sales` | Both roles; lines, customer, discount, tender, checkout request key and displayed subtotal |
 | `POST /api/parties` | Both roles for customers; Admin for suppliers |
-| `POST /api/products`, `/api/purchases`, `/api/payments`, `/api/expenses` | Admin business mutations |
+| `POST /api/products`, `/api/purchases`, `/api/payments`, `/api/expenses` | Admin and Manager business operations |
+| `GET /api/products/:id/batches`, `POST /api/adjustments` | Admin and Manager batch reconciliation and adjustments |
 | `POST /api/sales/:id/void` | Admin; complete same-day cancellation only |
 | `GET /api/report`, `/api/statement/:id` | Admin financial reporting |
 | `POST /api/profile`, `/api/users` | Admin branding / account creation |

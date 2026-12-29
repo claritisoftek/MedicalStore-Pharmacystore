@@ -1,3 +1,7 @@
+> **Pharmacy Web 1.2** · [Smart medicine finder, verification, approvals and branch inventory](docs/SMART_MEDICINE_FINDER.md)
+
+> Pharmacy Web ERP updates · [Operator guide](docs/HOSTINGER_WEB.md#safe-retries-and-stock-corrections) · [Verified changes and local benchmark](docs/WEB_REVIEW.md)
+
 > Web release 1.1: [Production changes and maintenance guide](docs/PRODUCTION_1_1.md).
 
 # Pharmacy — Web and Windows desktop

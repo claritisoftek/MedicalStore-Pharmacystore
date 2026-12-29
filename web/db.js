@@ -1,3 +1,5 @@
+import { finderSchema, defaultLocation } from "./finder-schema.js";
+import { readFileSync } from "node:fs";
 import mysql from "mysql2/promise";
 export function createPool(env = process.env) {
   if (!env.DB_NAME || !env.DB_USER)
@@ -10,6 +12,9 @@ export function createPool(env = process.env) {
     user: env.DB_USER,
     password: env.DB_PASSWORD || "",
     database: env.DB_NAME,
+    serverPublicKey: env.DB_SERVER_PUBLIC_KEY_PATH
+      ? readFileSync(env.DB_SERVER_PUBLIC_KEY_PATH, "utf8")
+      : undefined,
     connectionLimit: 5,
     charset: "utf8mb4",
     supportBigNumbers: true,
@@ -61,6 +66,11 @@ export async function initialize(pool) {
       "id INT AUTO_INCREMENT PRIMARY KEY, created VARCHAR(30) NOT NULL, user_id INT, action VARCHAR(100) NOT NULL, detail TEXT NOT NULL",
     imports:
       "id INT AUTO_INCREMENT PRIMARY KEY, digest VARCHAR(64) UNIQUE NOT NULL, created VARCHAR(30) NOT NULL, `rows` INT NOT NULL",
+    stock_adjustments:
+      "id INT AUTO_INCREMENT PRIMARY KEY, created VARCHAR(30) NOT NULL, batch_id INT NOT NULL, user_id INT NOT NULL, operator_name VARCHAR(100) NOT NULL, reason ENUM('Damage','Expiry','Recount') NOT NULL, note VARCHAR(500) NOT NULL, delta INT NOT NULL CHECK(delta<>0), FOREIGN KEY(batch_id) REFERENCES batches(id), FOREIGN KEY(user_id) REFERENCES users(id)",
+    operation_requests:
+      "request_key VARCHAR(90) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, operation ENUM('purchase','payment','expense','adjustment') NOT NULL, user_id INT NOT NULL, fingerprint CHAR(64) NOT NULL, result_id INT NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id)",
+    ...finderSchema,
     web_sessions:
       "token VARCHAR(64) PRIMARY KEY, user_id INT NOT NULL, csrf VARCHAR(64) NOT NULL, expires BIGINT NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id)",
     web_requests:
@@ -70,7 +80,7 @@ export async function initialize(pool) {
   };
   for (const [name, definition] of Object.entries(definitions))
     await pool.query(
-      `CREATE TABLE IF NOT EXISTS \`${name}\` (${definition}) ENGINE=InnoDB`,
+      `CREATE TABLE IF NOT EXISTS \`${name}\` (${definition}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
     );
   await pool.query("INSERT IGNORE INTO web_meta VALUES(1,1)");
   await pool.query("INSERT IGNORE INTO web_lock VALUES(1)");
@@ -86,9 +96,9 @@ export async function initialize(pool) {
       connection,
       "SELECT version FROM web_meta WHERE id=1",
     );
-    if (![1, 2].includes(before.version))
+    if (![1, 2, 3, 4].includes(before.version))
       throw new Error("Unsupported web database version");
-    if (before.version === 1) {
+    if (before.version < 4) {
       await connection.beginTransaction();
       try {
         await rows(connection, "SELECT id FROM web_lock WHERE id=1 FOR UPDATE");
@@ -106,6 +116,9 @@ export async function initialize(pool) {
           "expenses",
           "audit",
           "imports",
+          ...(before.version === 3
+            ? ["stock_adjustments", "operation_requests"]
+            : []),
         ])
           data[table] = await rows(connection, `SELECT * FROM \`${table}\``);
         if (data.users.length || data.products.length || data.parties.length) {
@@ -117,7 +130,7 @@ export async function initialize(pool) {
               created,
               JSON.stringify({
                 format: "pharmacy-web",
-                version: 1,
+                version: before.version,
                 created,
                 data,
               }),
@@ -152,17 +165,20 @@ export async function initialize(pool) {
       connection,
       "SHOW COLUMNS FROM users LIKE 'role'",
     );
-    if (!role.Type.includes("Manager"))
+    if (!role.Type.includes("Pharmacist"))
       await connection.query(
-        "ALTER TABLE users MODIFY role ENUM('Admin','Cashier','Manager','IT') NOT NULL",
+        "ALTER TABLE users MODIFY role ENUM('Admin','Cashier','Manager','IT','Pharmacist') NOT NULL",
       );
+    await defaultLocation(connection);
     const [meta] = await rows(
       connection,
       "SELECT version FROM web_meta WHERE id=1",
     );
-    if (![1, 2].includes(meta.version))
+    if (![1, 2, 3, 4].includes(meta.version))
       throw new Error("Unsupported web database version");
-    await connection.query("UPDATE web_meta SET version=2 WHERE id=1");
+    await connection.query(
+      "UPDATE web_meta SET version=4 WHERE id=1 AND version<4",
+    );
   } finally {
     await connection.query("SELECT RELEASE_LOCK('pharmacy_web_schema')");
     connection.release();
