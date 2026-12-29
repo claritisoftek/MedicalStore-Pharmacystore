@@ -1,3 +1,5 @@
+import { inventorySummary } from "./inventory.js";
+
 const $ = (s, r = document) => r.querySelector(s),
   root = $("#root"),
   modal = $("#modal");
@@ -27,7 +29,12 @@ let state,
   importFile = null,
   reportData = null,
   searchIndex = 0,
-  stockPage = 1;
+  catalogue = [],
+  productById = new Map(),
+  productByCode = new Map(),
+  stockPage = 1,
+  stockSummary,
+  checkingOut = false;
 function timestamp(value) {
   if (!value) return "—";
   const raw = String(value),
@@ -66,33 +73,51 @@ function batchTable(list) {
     ]),
   );
 }
+function stockAlerts() {
+  const counts = { out: 0, low: 0, expiry: 0, expired: 0 };
+  for (const info of stockSummary.values())
+    for (const key of Object.keys(counts)) if (info[key]) counts[key]++;
+  return [
+    ["out", "Out of stock"],
+    ["low", "At or below reorder level"],
+    ["expiry", "Expiring within 90 days"],
+    ["expired", "Expired stock"],
+  ]
+    .map(
+      ([key, label]) =>
+        `<button data-stock-filter="${key}" aria-pressed="false"><strong>${counts[key]}</strong>${label}</button>`,
+    )
+    .join("");
+}
+function expiryDetails(id) {
+  const { next, expiry, expired } = stockSummary.get(id);
+  return [
+    next ? e(next) : "—",
+    expiry ? `<small>${expiry} units within 90 days</small>` : "",
+    expired
+      ? `<small class="stock-alert">${expired} expired units</small>`
+      : "",
+  ].join("");
+}
 function stockView() {
   const q = $("[name=stock-search]").value.trim().toLowerCase(),
     category = $("[name=stock-category]").value,
     filter = $("[name=stock-filter]").value;
-  const cutoff = new Date(state.today + "T00:00:00Z");
-  cutoff.setUTCDate(cutoff.getUTCDate() + 90);
-  const soon = cutoff.toISOString().slice(0, 10);
-  const list = state.products.filter(
-    (p) =>
-      [p.name, p.sku, p.barcode || "", p.brand || "", p.variant || ""].some(
-        (v) => v.toLowerCase().includes(q),
-      ) &&
-      (!category || p.category === category) &&
-      (filter === "all" ||
-        (filter === "low" && p.sellable <= p.reorder) ||
-        (filter === "metadata" && (!p.brand || p.prescription === null)) ||
-        state.batches.some(
-          (b) =>
-            b.product_id === p.id &&
-            b.quantity > 0 &&
-            (filter === "expired"
-              ? b.expiry < state.today
-              : filter === "expiry" &&
-                b.expiry >= state.today &&
-                b.expiry <= soon),
-        )),
-  );
+  const list = state.products.filter((p) => {
+    if (category && p.category !== category) return false;
+    if (filter === "metadata") {
+      if (p.brand && p.prescription !== null) return false;
+    } else if (filter !== "all" && !stockSummary.get(p.id)[filter])
+      return false;
+    return [p.name, p.sku, p.barcode, p.brand, p.variant].some((v) =>
+      (v || "").toLowerCase().includes(q),
+    );
+  });
+  for (const button of document.querySelectorAll("[data-stock-filter]"))
+    button.setAttribute(
+      "aria-pressed",
+      String(filter === button.dataset.stockFilter),
+    );
   const pages = Math.max(1, Math.ceil(list.length / 25));
   stockPage = Math.min(stockPage, pages);
   $("#stock-results").innerHTML =
@@ -102,6 +127,7 @@ function stockView() {
         "Medicine / SKU",
         "Category",
         "Sellable / all units",
+        "Next expiry",
         "Price",
         "Actions",
       ],
@@ -111,6 +137,7 @@ function stockView() {
           `${e(p.name)}<small>${e(p.sku)} · ${e(p.barcode || "No barcode")}</small>${productDetails(p)}`,
           e(p.category),
           `${p.sellable} / ${p.stock}${p.sellable <= p.reorder ? '<small class="stock-alert">Low stock</small>' : ""}`,
+          expiryDetails(p.id),
           money(p.price),
           `<button data-action="medicine" data-id="${p.id}">Edit</button> <button data-action="batches" data-id="${p.id}">Batches</button>`,
         ]),
@@ -218,7 +245,7 @@ async function loginScreen() {
   const status = await api("/status");
   state = null;
   const setup = !status.configured;
-  root.innerHTML = `<section class="login"><img src="/assets/pharmacy-icon.png" alt="Medicine capsule"><h1>${setup ? "Welcome to your pharmacy" : "Welcome back"}</h1><p class="muted">${setup ? "Set up your pharmacy Admin account. Enter the SETUP_TOKEN saved in Hostinger, then choose a username and a password with at least 10 characters. You will use this username and password to sign in. Medicines and opening stock can be imported after setup." : "Sign in to manage your counter and pharmacy."}</p><form id="login-form">${setup ? field("token", "Private setup token", "", "password", 'required autocomplete="off"') : ""}${field("username", "Username", "", "text", 'required autocomplete="username" maxlength="100"')}${field("password", "Password", "", "password", `required autocomplete="${setup ? "new-password" : "current-password"}" ${setup ? 'minlength="10"' : ""} maxlength="200"`)}<p id="login-error" class="error hidden" role="alert"></p><button type="submit" class="primary">${setup ? "Create Admin account" : "Sign in"}</button></form><p class="muted"><small>Pharmacy Web · English · PKR</small></p></section>`;
+  root.innerHTML = `<section class="login"><img src="/assets/pharmacy-icon.png" alt="Medicine capsule"><h1>${setup ? "Welcome to your pharmacy" : "Welcome back"}</h1><p class="muted">${setup ? "Set up your pharmacy Admin account. Enter your private setup token, then choose a username and a password with at least 10 characters. You will use this username and password to sign in. Medicines and opening stock can be imported after setup." : "Sign in to manage your counter and pharmacy."}</p><form id="login-form">${setup ? field("token", "Private setup token", "", "password", 'required autocomplete="off"') : ""}${field("username", "Username", "", "text", 'required autocomplete="username" maxlength="100"')}${field("password", "Password", "", "password", `required autocomplete="${setup ? "new-password" : "current-password"}" ${setup ? 'minlength="10"' : ""} maxlength="200"`)}<p id="login-error" class="error hidden" role="alert"></p><button type="submit" class="primary">${setup ? "Create Admin account" : "Sign in"}</button></form><p class="muted"><small>Pharmacy Web · English · PKR</small></p></section>`;
   $("#login-form").onsubmit = async (ev) => {
     ev.preventDefault();
     const b = $("button", ev.target);
@@ -248,6 +275,21 @@ async function loginScreen() {
 }
 async function refresh() {
   state = await api("/state");
+  productById = new Map();
+  productByCode = new Map();
+  catalogue = state.products.map((p) => {
+    productById.set(p.id, p);
+    for (const code of [p.sku, p.barcode]) {
+      if (code && !productByCode.has(code.toLowerCase()))
+        productByCode.set(code.toLowerCase(), p);
+    }
+    return {
+      product: p,
+      search: [p.name, p.sku, p.barcode, p.brand, p.variant]
+        .join("\n")
+        .toLowerCase(),
+    };
+  });
   render();
 }
 function render() {
@@ -269,13 +311,20 @@ function render() {
       ? ["Administration"]
       : ["Counter", "Sales", "Customers"];
   if (!pages.includes(page)) page = pages[0];
-  root.innerHTML = `<header><div class="app-identity"><img src="/assets/pharmacy-icon.png" alt="Medicine capsule"><span>Pharmacy</span></div><div class="company"><img src="${e(p.logo || "/assets/company-default.png")}" alt="Company logo"><div><strong>${e(p.name || "Your Pharmacy")}</strong><small>${e(p.tagline || "Your health, our care")}</small></div></div><div class="account">${e(state.user.username)} · ${e(state.user.role)}<br><button data-action="password">Password</button><button data-action="logout">Sign out</button></div></header><nav aria-label="Main navigation">${pages.map((n) => `<button data-page="${n}" class="${page === n ? "active" : ""}" ${page === n ? 'aria-current="page"' : ""}>${n}</button>`).join("")}</nav><section class="workspace"><div class="intro"><div><h1>${e(page === "Counter" ? "A little care. A better day." : page)}</h1><p class="muted">${e({ Counter: "Everything you need for a smooth day at the counter.", Stock: "Manage medicines, batches and expiry dates.", Purchases: "Receive stock and keep vendor bills together.", Sales: "Review and reprint your latest 200 sales.", Customers: "Keep customer accounts and receivables in view.", Suppliers: "Manage vendors and outstanding payables.", Expenses: "Record operating costs with a clear audit trail.", Reports: "Understand your sales, costs and recorded cash movement.", Administration: "Manage your company, team and business data." }[page])}</p></div><div class="tag">${e(state.today)} · PKR</div></div><div id="page-content"></div></section><footer class="foot">Pharmacy Web · Shared online database · <button data-action="refresh">Refresh records</button></footer>`;
+  root.innerHTML = `<header><div class="app-identity"><img src="/assets/pharmacy-icon.png" alt="Medicine capsule"><span>Pharmacy</span></div><div class="company"><img src="${e(p.logo || "/assets/company-default.png")}" alt="Company logo"><div><strong>${e(p.name || "Your Pharmacy")}</strong><small>${e(p.tagline || "Your health, our care")}</small></div></div><div class="account">${e(state.user.username)} · ${e(state.user.role)}<br><button data-action="password">Password</button><button data-action="logout">Sign out</button></div></header><nav aria-label="Main navigation">${pages.map((n) => `<button data-page="${n}" class="${page === n ? "active" : ""}" ${page === n ? 'aria-current="page"' : ""}>${n}</button>`).join("")}</nav><section class="workspace"><div class="intro"><div><h1>${e(page === "Counter" ? "Sales counter" : page)}</h1><p class="muted">${e({ Counter: "Scan a barcode or search by medicine, brand or SKU.", Stock: "Counts cover all medicines. Select a count to filter the list.", Purchases: "Receive stock and keep vendor bills together.", Sales: "Review and reprint your latest 200 sales.", Customers: "Keep customer accounts and receivables in view.", Suppliers: "Manage vendors and outstanding payables.", Expenses: "Record operating costs with a clear audit trail.", Reports: "Understand your sales, costs and recorded cash movement.", Administration: "Manage your company, team and business data." }[page])}</p></div><div class="tag">${e(state.today)} · PKR</div></div><div id="page-content"></div></section><footer class="foot">Pharmacy Web · Shared online database · <button data-action="refresh">Refresh records</button></footer>`;
   renderPage();
 }
 function renderPage() {
   const node = $("#page-content");
   if (page === "Counter") {
-    node.innerHTML = `<div class="counter"><section><h2>Find a medicine</h2><form id="search-form" class="search"><label class="muted" for="search">Search name, SKU or scan a barcode and press Enter</label><input id="search" placeholder="Search or scan a medicine…" autocomplete="off"></form><div id="medicines"></div></section><aside class="cart" id="current-sale"><h2>Current sale <small id="cart-count"></small></h2>${select("customer", "Customer", [["", "Walk-in customer"], ...partyOptions("Customer")])}<div class="cart-lines" id="cart-lines"></div><div class="payment"><div class="pair"><span>Subtotal</span><strong id="subtotal"></strong></div><div class="two">${field("discount", "Discount (PKR)", "0", "number", 'min="0" step="0.01"')}${field("tender", "Cash received (PKR)", "0", "number", 'min="0" step="0.01"')}</div><button data-action="exact-cash">Exact cash</button><p id="payment-validation" class="error hidden" role="alert"></p><div class="pair total"><span>Total</span><span id="total"></span></div><div class="pair"><span>Change / balance</span><strong id="change"></strong></div><p class="error hidden" id="checkout-error" role="alert"></p><button class="primary" data-action="checkout">${icon("credit-card-white")} Complete sale · F5</button><button data-action="clear-cart">Clear cart</button></div></aside></div><a href="#current-sale" id="mobile-cart-link" class="button primary hidden">Review sale</a>`;
+    searchIndex = 0;
+    node.innerHTML = `<div class="counter"><section><h2>Find a medicine</h2><form id="search-form" class="search"><label class="muted" for="search">Use ↑ ↓ to select, Tab for quantity and Enter to add</label><input id="search" placeholder="Search or scan a medicine…" autocomplete="off"></form><div id="medicines"></div></section><aside class="cart" id="current-sale"><h2>Current sale <small id="cart-count"></small></h2>${select("customer", "Customer", [["", "Walk-in customer"], ...partyOptions("Customer")])}<div class="cart-lines" id="cart-lines"></div><div class="payment"><div class="pair"><span>Subtotal</span><strong id="subtotal"></strong></div><div class="two">${field("discount", "Discount (PKR)", "0", "number", 'min="0" step="0.01"')}${field("tender", "Cash received (PKR)", "0", "number", 'min="0" step="0.01"')}</div><button data-action="exact-cash">Exact cash</button><p id="payment-validation" class="error hidden" role="alert"></p><div class="pair total"><span>Total</span><span id="total"></span></div><div class="pair"><span>Change / balance</span><strong id="change"></strong></div><p class="error hidden" id="checkout-error" role="alert"></p><button class="primary" data-action="checkout">${icon("credit-card-white")} Complete sale · F5</button><button data-action="clear-cart">Clear cart</button></div></aside></div><a href="#current-sale" id="mobile-cart-link" class="button primary hidden">Review sale</a>`;
+    $(".intro p").innerHTML =
+      `<span class="shortcuts"><span><kbd>F2</kbd> Search</span><span><kbd>F3</kbd> Cash received</span><span><kbd>F4</kbd> Exact cash</span><span><kbd>F5</kbd> Complete sale</span></span>`;
+    $("#search").setAttribute("aria-keyshortcuts", "F2");
+    $("[name=tender]").setAttribute("aria-keyshortcuts", "F3");
+    $("[data-action=exact-cash]").setAttribute("aria-keyshortcuts", "F4");
+    $("[data-action=checkout]").setAttribute("aria-keyshortcuts", "F5");
     $("#search").oninput = () => {
       searchIndex = 0;
       medicineTable();
@@ -292,6 +341,9 @@ function renderPage() {
           ),
         );
         markSearchResult();
+        results[searchIndex]
+          ?.closest("tr")
+          .scrollIntoView({ block: "nearest" });
       }
       if (ev.key === "Tab" && !ev.shiftKey && results[searchIndex]) {
         ev.preventDefault();
@@ -301,10 +353,8 @@ function renderPage() {
     $("#search-form").onsubmit = (ev) => {
       ev.preventDefault();
       const q = $("#search").value.trim().toLowerCase(),
-        found = state.products.find(
-          (p) => p.barcode?.toLowerCase() === q || p.sku.toLowerCase() === q,
-        );
-      if (found) addCart(found.id);
+        found = productByCode.get(q);
+      if (found && searchIndex === 0) addCart(found.id);
       else {
         const result = document.querySelectorAll("[data-result]")[searchIndex];
         if (result)
@@ -317,23 +367,42 @@ function renderPage() {
     for (const name of ["discount", "tender"])
       $(`[name=${name}]`).oninput = totals;
     $("[name=customer]").onchange = totals;
+    if (pendingSale) {
+      $("[name=discount]").value = pendingSale.discount;
+      $("[name=tender]").value = pendingSale.tender;
+      $("[name=customer]").value = pendingSale.customer_id || "";
+    }
     medicineTable();
     cartView();
+    if (matchMedia("(pointer: fine)").matches)
+      $("#search").focus({ preventScroll: true });
     return;
   }
   if (page === "Stock") {
-    node.innerHTML = `<div class="toolbar"><button class="primary" data-action="medicine">Add medicine</button><button data-action="import">Import Excel</button><a class="button" href="/api/import/template">Download Excel template</a></div><div class="toolbar">${field("stock-search", "Search stock (name, SKU, barcode, brand)", "", "search")}${select("stock-category", "Category", [["", "All categories"], ...[...new Set(state.products.map((p) => p.category))].map((c) => [c, c])])}${select(
+    stockSummary = inventorySummary(state.products, state.batches, state.today);
+    node.innerHTML = `<div class="stock-alerts" role="group" aria-label="Medicine counts across all stock">${stockAlerts()}</div><div class="toolbar"><button class="primary" data-action="medicine">Add medicine</button><button data-action="import">Import Excel</button><a class="button" href="/api/import/template">Download Excel template</a></div><div class="toolbar">${field("stock-search", "Search stock (name, SKU, barcode, brand)", "", "search")}${select("stock-category", "Category", [["", "All categories"], ...[...new Set(state.products.map((p) => p.category))].map((c) => [c, c])])}${select(
       "stock-filter",
       "Show",
       [
         ["all", "All stock"],
         ["low", "Low stock"],
+        ["out", "Out of stock"],
         ["expiry", "Expires within 90 days"],
         ["expired", "Expired batches"],
         ["metadata", "Missing product details"],
       ],
     )}</div><div id="stock-results"></div>`;
     stockPage = 1;
+    for (const button of node.querySelectorAll("[data-stock-filter]"))
+      button.onclick = () => {
+        const filter = $("[name=stock-filter]");
+        filter.value =
+          filter.value === button.dataset.stockFilter
+            ? "all"
+            : button.dataset.stockFilter;
+        stockPage = 1;
+        stockView();
+      };
     for (const input of node.querySelectorAll("input,select"))
       input.oninput = () => {
         stockPage = 1;
@@ -366,18 +435,20 @@ function renderPage() {
     )}`;
   }
   if (page === "Sales") {
-    node.innerHTML = table(
-      ["Receipt", "Date", "Customer", "Total", "Paid", "Status", "Actions"],
-      state.sales.map((s) => [
-        s.id,
-        timestamp(s.created),
-        e(s.customer || "Walk-in"),
-        money(s.total),
-        money(s.paid),
-        e(s.status),
-        `<a class="button" target="_blank" rel="noopener" href="/print/sale/${s.id}?size=80">Print</a> ${state.permissions.business && s.status === "Posted" && s.created.slice(0, 10) === state.today ? `<button class="danger" data-action="void" data-id="${s.id}">Cancel sale</button>` : ""}`,
-      ]),
-    );
+    node.innerHTML =
+      `<button class="primary" data-page="Counter" aria-keyshortcuts="F2">Back to counter · F2</button>` +
+      table(
+        ["Receipt", "Date", "Customer", "Total", "Paid", "Status", "Actions"],
+        state.sales.map((s) => [
+          s.id,
+          timestamp(s.created),
+          e(s.customer || "Walk-in"),
+          money(s.total),
+          money(s.paid),
+          e(s.status),
+          `<a class="button" target="_blank" rel="noopener" href="/print/sale/${s.id}?size=80">Print</a> ${state.permissions.business && s.status === "Posted" && s.created.slice(0, 10) === state.today ? `<button class="danger" data-action="void" data-id="${s.id}">Cancel sale</button>` : ""}`,
+        ]),
+      );
   }
   if (page === "Customers" || page === "Suppliers") {
     const kind = page === "Customers" ? "Customer" : "Supplier";
@@ -475,13 +546,20 @@ function renderPage() {
       ]),
     )}`;
 }
-function medicineTable() {
+const resultSize = 40;
+function medicineTable(limit = resultSize) {
   const q = $("#search").value.trim().toLowerCase();
-  const list = state.products.filter((p) =>
-    [p.name, p.sku, p.barcode || "", p.brand || "", p.variant || ""].some((s) =>
-      s.toLowerCase().includes(q),
-    ),
-  );
+  const exact = productByCode.get(q);
+  const list = exact ? [exact] : [];
+  let more = false;
+  for (const { product, search } of catalogue) {
+    if (product === exact || !search.includes(q)) continue;
+    if (list.length === limit) {
+      more = true;
+      break;
+    }
+    list.push(product);
+  }
   $("#medicines").innerHTML = table(
     ["Medicine", "Available", "Price", ""],
     list.map((p) => [
@@ -492,6 +570,16 @@ function medicineTable() {
     ]),
     "No medicines found. Admin or Manager can add medicines and receive stock.",
   );
+  if (more) {
+    const next = document.createElement("button");
+    next.textContent = "Show more medicines";
+    next.onclick = () => {
+      searchIndex = limit;
+      medicineTable(limit + resultSize);
+      document.querySelectorAll("[data-result] input")[searchIndex]?.focus();
+    };
+    $("#medicines").append(next);
+  }
   for (const input of document.querySelectorAll("[data-result] input"))
     input.onkeydown = (ev) => {
       if (ev.key === "Enter") {
@@ -514,7 +602,7 @@ function editable() {
 function addCart(id, quantity = 1) {
   try {
     editable();
-    const p = state.products.find((p) => p.id === id),
+    const p = productById.get(id),
       line = cart.find((l) => l.product_id === id),
       q = (line?.quantity || 0) + quantity;
     if (!Number.isInteger(quantity) || quantity < 1)
@@ -531,6 +619,18 @@ function addCart(id, quantity = 1) {
     notice(err.message);
   }
 }
+function resetSale() {
+  cart = [];
+  requestKey = null;
+  pendingSale = null;
+  if (!$("#cart-lines")) return;
+  $("[name=customer]").value = "";
+  $("[name=discount]").value = "0";
+  $("[name=tender]").value = "0";
+  $("#checkout-error").classList.add("hidden");
+  cartView();
+  $("#search").focus();
+}
 function cartView() {
   if (!$("#cart-lines")) return;
   $("#cart-count").textContent = `(${cart.length})`;
@@ -539,7 +639,7 @@ function cartView() {
   $("#cart-lines").innerHTML = cart.length
     ? cart
         .map((l) => {
-          const p = state.products.find((p) => p.id === l.product_id);
+          const p = productById.get(l.product_id);
           return `<div class="cart-line"><div><strong>${e(p?.name || "Unavailable medicine")}</strong><small>${money(p?.price || 0)} per unit</small></div><strong>${money((p?.price || 0) * l.quantity)}</strong><div class="quantity"><button data-action="quantity" data-id="${l.product_id}" data-step="-1" aria-label="Decrease quantity">−</button><input aria-label="Quantity for ${e(p?.name)}" data-quantity="${l.product_id}" type="number" min="1" step="1" value="${l.quantity}"><button data-action="quantity" data-id="${l.product_id}" data-step="1" aria-label="Increase quantity">+</button><button class="remove" data-action="remove" data-id="${l.product_id}">Remove</button></div></div>`;
         })
         .join("")
@@ -550,7 +650,7 @@ function cartView() {
         editable();
         const q = Number(input.value),
           id = Number(input.dataset.quantity),
-          p = state.products.find((p) => p.id === id);
+          p = productById.get(id);
         if (!Number.isInteger(q) || q < 1 || q > p.sellable)
           throw Error("Enter a whole quantity within available stock");
         cart.find((l) => l.product_id === id).quantity = q;
@@ -564,10 +664,7 @@ function cartView() {
 }
 function totals() {
   const subtotal = cart.reduce(
-    (sum, l) =>
-      sum +
-      (state.products.find((p) => p.id === l.product_id)?.price || 0) *
-        l.quantity,
+    (sum, l) => sum + (productById.get(l.product_id)?.price || 0) * l.quantity,
     0,
   );
   const parse = (value) =>
@@ -599,7 +696,7 @@ function totals() {
   $("#payment-validation").textContent = error;
   $("#payment-validation").classList.toggle("hidden", !error);
   $("[data-action=checkout]").disabled =
-    !pendingSale && (!cart.length || !!error);
+    checkingOut || (!pendingSale && (!cart.length || !!error));
   return { subtotal, total, error };
 }
 async function fileBase64(file) {
@@ -612,7 +709,8 @@ async function fileBase64(file) {
     r.readAsDataURL(file);
   });
 }
-async function checkout(button) {
+async function checkout() {
+  if (checkingOut) return;
   if (!cart.length && !pendingSale) throw Error("Add a medicine first");
   if (!pendingSale) {
     const summary = totals();
@@ -620,27 +718,18 @@ async function checkout(button) {
     requestKey = requestKey || crypto.randomUUID();
     pendingSale = {
       request_key: requestKey,
-      expected_subtotal: totals().subtotal,
+      expected_subtotal: summary.subtotal,
       lines: cart.map((l) => ({ ...l })),
       customer_id: $("[name=customer]").value || null,
       discount: $("[name=discount]").value,
       tender: $("[name=tender]").value,
     };
   }
-  button.disabled = true;
+  checkingOut = true;
+  totals();
+  let result;
   try {
-    const result = await api("/sales", pendingSale);
-    cart = [];
-    pendingSale = null;
-    requestKey = null;
-    await refresh();
-    notice("Sale completed. Open Sales to print the receipt.");
-    page = "Sales";
-    render();
-    const link = document.querySelector(
-      `a[href="/print/sale/${result.id}?size=80"]`,
-    );
-    link?.focus();
+    result = await api("/sales", pendingSale);
   } catch (err) {
     const target = $("#checkout-error");
     if (target) {
@@ -657,12 +746,35 @@ async function checkout(button) {
     }
     throw err;
   } finally {
+    checkingOut = false;
     if ($("#subtotal")) totals();
-    else button.disabled = false;
+  }
+  // The sale is confirmed. A failed follow-up read must never invite another charge.
+  resetSale();
+  page = "Sales";
+  render();
+  $("#page-content").innerHTML =
+    `<p role="status">Sale #${e(result.id)} completed. Refreshing records…</p>`;
+  const receipt = `/print/sale/${result.id}?size=80`;
+  try {
+    await refresh();
+    notice("Sale completed. Open Sales to print the receipt.");
+    $(`a[href="${receipt}"]`)?.focus();
+  } catch {
+    const content = $("#page-content");
+    if (!content || page !== "Sales")
+      return notice("Sale completed. Refresh records to view the receipt.");
+    content.innerHTML = `<p role="status">Sale #${e(result.id)} completed. Records could not refresh. Do not repeat this sale.</p>
+      <a class="button" target="_blank" rel="noopener" href="${receipt}">Print receipt</a>
+      <button data-action="refresh">Retry refresh</button>`;
   }
 }
 const actions = {
-  refresh: () => refresh(),
+  refresh: () => {
+    if (pendingSale)
+      throw Error("Retry the pending checkout before refreshing");
+    return refresh();
+  },
   add: (b) =>
     addCart(
       Number(b.dataset.id),
@@ -739,7 +851,7 @@ const actions = {
   quantity: (b) => {
     editable();
     const l = cart.find((l) => l.product_id === Number(b.dataset.id)),
-      p = state.products.find((p) => p.id === l.product_id),
+      p = productById.get(l.product_id),
       q = l.quantity + Number(b.dataset.step);
     if (q < 1 || q > p.sellable)
       throw Error("Quantity is outside available stock");
@@ -749,12 +861,12 @@ const actions = {
   remove: (b) => {
     editable();
     cart = cart.filter((l) => l.product_id !== Number(b.dataset.id));
-    cartView();
+    if (!cart.length) resetSale();
+    else cartView();
   },
   "clear-cart": () => {
     editable();
-    cart = [];
-    cartView();
+    resetSale();
   },
   checkout,
   logout: async () => {
@@ -1114,14 +1226,36 @@ document.addEventListener("click", async (ev) => {
   }
 });
 document.addEventListener("keydown", (ev) => {
-  if (page !== "Counter" || modal.open || !state) return;
-  if (ev.key === "F2") {
+  if (
+    modal.open ||
+    !state ||
+    ev.altKey ||
+    ev.ctrlKey ||
+    ev.metaKey ||
+    ev.shiftKey
+  )
+    return;
+  if (ev.key === "F2" && page === "Sales") {
     ev.preventDefault();
-    $("#search")?.focus();
+    page = "Counter";
+    render();
+    $("#search").focus();
+    return;
+  }
+  if (page !== "Counter") return;
+  if (ev.key === "F2" || ev.key === "F3") {
+    ev.preventDefault();
+    const field = $(ev.key === "F2" ? "#search" : "[name=tender]");
+    field.focus();
+    field.select();
+  }
+  if (ev.key === "F4") {
+    ev.preventDefault();
+    if (!ev.repeat) $("[data-action=exact-cash]").click();
   }
   if (ev.key === "F5") {
     ev.preventDefault();
-    $("[data-action=checkout]")?.click();
+    if (!ev.repeat) $("[data-action=checkout]")?.click();
   }
 });
 (async () => {

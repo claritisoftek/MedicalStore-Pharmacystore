@@ -727,3 +727,96 @@ td:first-child {
     width: 80px;
   }
 }
+
+.shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 20px;
+  font-size: 13px;
+}
+kbd {
+  display: inline-block;
+  font: 600 12px "Segoe UI", Arial, sans-serif;
+  padding: 3px 6px;
+  margin-right: 3px;
+  color: var(--green);
+  border: 1px solid #cad5c6;
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: white;
+}
+.stock-alerts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0 0 24px;
+}
+.stock-alerts button {
+  align-items: flex-start;
+  flex-direction: column;
+  text-align: left;
+  font-size: 14px;
+  padding: 14px 18px;
+}
+.stock-alerts strong {
+  font-size: 26px;
+  font-variant-numeric: tabular-nums;
+}
+.stock-alerts [aria-pressed="true"] {
+  color: white;
+  background: var(--green);
+}
+.search input {
+  margin-top: 6px;
+}
+@media (max-width: 850px) {
+  .stock-alerts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .stock-alerts button {
+    padding: 12px;
+  }
+}
+@media (max-width: 760px) {
+  .shortcuts {
+    display: none;
+  }
+}
+
+@media (min-width: 761px) {
+  header {
+    height: 78px;
+    padding-block: 10px;
+  }
+  nav {
+    padding-block: 7px;
+  }
+  .workspace {
+    padding-top: 20px;
+  }
+  .intro {
+    margin-bottom: 18px;
+  }
+  .intro:has(.shortcuts) > div:first-child {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+  }
+  .intro:has(.shortcuts) h1 {
+    font-size: 28px;
+    white-space: nowrap;
+    margin: 0;
+  }
+  .cart {
+    gap: 10px;
+  }
+  .payment {
+    gap: 8px;
+  }
+  .cart .primary {
+    padding: 12px;
+  }
+  .cart-line {
+    padding: 10px 0;
+  }
+}

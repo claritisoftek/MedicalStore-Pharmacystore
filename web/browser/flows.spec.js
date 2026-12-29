@@ -12,7 +12,7 @@ test("Counter, print receipt, admin forms, responsive layout and logout", async 
   await page.getByLabel("Password", { exact: true }).fill("test-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "A little care. A better day." }),
+    page.getByRole("heading", { name: "Sales counter" }),
   ).toBeVisible();
   await page
     .getByRole("button", { name: "Administration", exact: true })
@@ -228,4 +228,110 @@ test("Counter, print receipt, admin forms, responsive layout and logout", async 
     page.getByRole("button", { name: "Sign in", exact: true }),
   ).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+async function openCounter(page) {
+  await page.goto("/");
+  await page.getByLabel("Username", { exact: true }).fill("Admin");
+  await page.getByLabel("Password", { exact: true }).fill("test-password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.locator("#search")).toBeVisible();
+}
+
+test("Clearing or removing the last item starts a clean walk-in sale", async ({
+  page,
+}) => {
+  await openCounter(page);
+  for (const action of ["clear-cart", "remove"]) {
+    await page.locator("#search").fill("999");
+    await page.keyboard.press("Enter");
+    await page.locator("[name=customer]").selectOption({ index: 1 });
+    await page.locator("[name=discount]").fill("3");
+    await page.locator("[name=tender]").fill("10");
+    await page.locator(`[data-action=${action}]`).click();
+    await expect(page.locator("[name=customer]")).toHaveValue("");
+    await expect(page.locator("[name=discount]")).toHaveValue("0");
+    await expect(page.locator("[name=tender]")).toHaveValue("0");
+  }
+  await page.locator("#search").fill("999");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#total")).toContainText("10.00");
+  await expect(page.locator("[data-action=checkout]")).toBeDisabled();
+});
+
+test("Keyboard checkout confirms a posted sale even when refreshing records fails", async ({
+  page,
+}) => {
+  await openCounter(page);
+  const sales = async () =>
+    (await (await page.request.get("/api/state")).json()).sales;
+  const before = await sales();
+  await page.keyboard.press("F2");
+  await expect(page.locator("#search")).toBeFocused();
+  await page.keyboard.type("999");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("F3");
+  await expect(page.locator("[name=tender]")).toBeFocused();
+  await page.keyboard.press("F4");
+  await expect(page.locator("[name=tender]")).toHaveValue("10.00");
+  await page.route("**/api/state", (route) => route.abort(), { times: 1 });
+  await page.keyboard.press("F5");
+  await expect(page.locator("#page-content")).toContainText(
+    "Do not repeat this sale.",
+  );
+  const after = await sales();
+  expect(after.length).toBe(before.length + 1);
+  await expect(page.getByText("Print receipt")).toHaveAttribute(
+    "href",
+    `/print/sale/${after[0].id}?size=80`,
+  );
+  await page.getByText("Retry refresh").click();
+  await expect(page.getByText("Retry refresh")).toHaveCount(0);
+  await page.keyboard.press("F2");
+  await expect(page.locator("#search")).toBeFocused();
+  await expect(page.locator("#cart-count")).toHaveText("(0)");
+  expect((await sales()).length).toBe(after.length);
+});
+
+test("Large catalogues keep exact scans accessible and filter stock by expiry", async ({
+  page,
+}) => {
+  await page.route("**/api/state", async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.today = "2027-01-01";
+    data.products = Array.from({ length: 1000 }, (_, i) => ({
+      ...data.products[0],
+      id: i + 1,
+      name: "Item " + i,
+      sku: "SKU" + i,
+      barcode: String(100000 + i),
+      stock: 5,
+      sellable: i === 0 ? "0" : "5",
+      reorder: 1,
+    }));
+    data.batches = [
+      { product_id: 1, quantity: 5, expiry: "2026-12-31" },
+      { product_id: 2, quantity: 5, expiry: "2027-01-01" },
+    ];
+    await route.fulfill({ response, json: data });
+  });
+  await openCounter(page);
+  await expect(page.locator("[data-result]")).toHaveCount(40);
+  await page.getByText("Show more medicines").click();
+  await expect(page.locator("[data-result]")).toHaveCount(80);
+  await page.locator("#search").fill("100999");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#cart-lines")).toContainText("Item 999");
+  await page.locator("[data-page=Stock]").click();
+  for (const key of ["out", "low", "expired", "expiry"]) {
+    const filter = page.locator(`[data-stock-filter=${key}]`);
+    await expect(filter.locator("strong")).toHaveText("1");
+    await filter.click();
+    await expect(filter).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator("#stock-results tbody tr")).toHaveCount(1);
+    await expect(page.locator("#stock-results")).toContainText(
+      key === "expiry" ? "Item 1" : "Item 0",
+    );
+  }
 });

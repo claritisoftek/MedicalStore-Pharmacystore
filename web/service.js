@@ -493,8 +493,26 @@ export class Service {
     return Number(r.owed) - Number(paid.paid);
   }
   async parties() {
-    const list = await rows(this.pool, "SELECT * FROM parties ORDER BY name");
-    for (const p of list) p.balance = await this.balance(this.pool, p.id);
+    // Aggregate each ledger before joining so multiple payments never multiply invoices.
+    const list = await rows(
+      this.pool,
+      `SELECT p.*,
+        (CASE WHEN p.kind='Customer' THEN COALESCE(s.owed,0)
+              ELSE COALESCE(v.owed,0) END) - COALESCE(m.paid,0) AS balance
+       FROM parties p
+       LEFT JOIN (
+         SELECT customer_id, SUM(total-paid) AS owed FROM sales
+         WHERE status='Posted' AND customer_id IS NOT NULL GROUP BY customer_id
+       ) s ON s.customer_id=p.id
+       LEFT JOIN (
+         SELECT supplier_id, SUM(total-paid) AS owed FROM purchases GROUP BY supplier_id
+       ) v ON v.supplier_id=p.id
+       LEFT JOIN (
+         SELECT party_id, SUM(amount) AS paid FROM payments GROUP BY party_id
+       ) m ON m.party_id=p.id
+       ORDER BY p.name, p.id`,
+    );
+    for (const party of list) party.balance = Number(party.balance);
     return list;
   }
   async payment(user, v) {

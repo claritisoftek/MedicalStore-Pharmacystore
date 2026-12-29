@@ -21,6 +21,7 @@ Web technology: Node.js 22 or 24, Express 5, MySQL/MariaDB InnoDB through mysql2
 | `APP_URL` | Your exact HTTPS website origin, e.g. `https://pharmacy.example.com` (no path) |
 | `DB_HOST` | `127.0.0.1` for Hostinger's local MySQL service |
 | `DB_PORT` | `3306` |
+| `DB_SERVER_PUBLIC_KEY_PATH` | For local MySQL 8 with caching_sha2_password, set the absolute path to the server’s public_key.pem supplied by the database administrator. Refresh it on key rotation. This authenticates the password exchange only. Use a private local database connection. |
 | `DB_USER` | Full database username from hPanel |
 | `DB_PASSWORD` | That database user's password |
 | `DB_NAME` | Full dedicated database name from hPanel |
@@ -41,19 +42,19 @@ Official Hostinger references:
 - https://www.hostinger.com/support/how-to-add-environment-variables-during-node-js-application-deployment/
 
 ## Daily operation
-- **Stock:** create medicines and unit sale prices, or download the opening-inventory template. All quantities are whole sale units; use the same tablet/strip/unit basis for purchase and sale prices.
-- **Suppliers / Purchases:** create supplier, add multiple dated batches to a vendor bill, enter the paid amount, save and print the A4 bill. Saving updates inventory and payables atomically.
-- **Counter:** type a medicine or scan an exact barcode/SKU and press Enter; Add, edit quantities, select a customer when granting credit, enter discount and cash received. Complete sale uses current server prices and earliest unexpired batches. Excess tender is change; only applied payment is stored. F2 focuses search and F5 submits. Sales provides receipt reprints.
-- **Customers / Suppliers:** record subsequent collections/vendor payments and print statements. Payments cannot exceed the outstanding balance. Admin manages payments; Cashier can add customers and sell.
-- **Sales:** last 200 records; Cashier sees their own sales. Admin can cancel an entire posted same-day sale if subsequent payments do not prevent cancellation. No partial/historical returns workflow is claimed.
+- **Stock** shows four counts that filter the medicine list. Counts overlap. A medicine with no sellable units also counts as low stock. The expiry column shows the next sellable expiry and the number of units expiring within 90 days or already expired. Use the same whole unit for purchase and sale prices.
+- **Suppliers and Purchases** let you create a supplier and add dated batches to a vendor bill. Enter the amount paid, save the bill and print it on A4. Saving updates inventory and payables together.
+- **Counter** accepts medicine names, SKUs and barcode scans. Press Enter to add an item. Edit quantities, choose a customer for credit, then enter any discount and cash received. Checkout uses current server prices and the earliest unexpired batches. The system records the applied payment and displays excess cash as change. F2 returns to search from Counter or Sales. F3 selects cash received. F4 fills exact cash. F5 submits a valid checkout. Clearing the cart or removing the last item resets the customer, discount and cash.
+- **Customers and Suppliers** show balances and printable statements. Admins and Managers can record payments up to the outstanding amount. Cashiers can add customers and sell.
+- **Sales** lists the latest 200 records and offers receipt reprints. Cashiers see their own sales. Admins and Managers can cancel a whole sale on the same day if subsequent payments allow it. Partial and historical returns are unavailable.
 - **Expenses / Reports:** record expenses and run date-range revenue, cost of goods, operating-result and cash-movement reports. Figures use PKR paisa integers; Pakistan calendar dates are used server-side.
-- **Administration:** change company logo/name/contact/footer, create Admin/Cashier users, download/restore backups and review recent audit activity. Changing one's password signs out all of that user's sessions. Sessions expire after eight hours and persist in MySQL across server restarts.
+- **Administration** lets authorized users update the company profile, manage accounts, download backups and review recent activity. Only Admins can manage other Admins or restore backups. Changing one's password signs out all of that user's sessions. Sessions expire after eight hours and persist in MySQL across server restarts.
 
 ## Printer behavior
 Receipts support 58 mm, 80 mm and A4 browser layouts. Vendor bills, statements and reports use A4. Use **Print / Save PDF** and choose the matching paper size in the browser and installed printer driver. Browser security requires the user's print dialog; silent Windows native printing is a desktop-only feature. No remote host can directly control a customer's USB printer. Actual thermal roll margins/height, A4 output and barcode scanner hardware require device acceptance checks.
 
 ## Excel opening inventory
-Use the web template, not a renamed desktop workbook. Columns in order: `sku, name, barcode, category, price, reorder, batch, expiry, quantity, cost`. Prices/costs are PKR decimal strings/numbers with at most two decimals, dates `YYYY-MM-DD`, quantities/reorder whole numbers. Upload `.xlsx` up to 5 MB / 5,000 data rows, validate/preview, then explicitly Apply. Formula cells and expired stock are rejected. Identical workbook bytes cannot be applied twice; importing changed files again can add new batches, so operators must check contents carefully. Existing SKUs must match catalogue fields. Imports do not load transaction history or opening party balances.
+Use the web template with these columns in order. Keep the header row as `sku, name, barcode, category, price, reorder, batch, expiry, quantity, cost, brand, prescription, variant`. Enter the brand and a Yes or No prescription flag. The variant may be blank. Use up to two decimal places for PKR prices and costs, `YYYY-MM-DD` for dates and whole numbers for quantities and reorder levels. Upload `.xlsx` up to 5 MB / 5,000 data rows, validate/preview, then explicitly Apply. Formula cells and expired stock are rejected. Identical workbook bytes cannot be applied twice. Importing changed files again can add new batches, so operators must check contents carefully. Existing SKUs must match catalogue fields. Imports do not load transaction history or opening party balances.
 
 ## Backups, restore and redeployment
 Business data, logos, sessions and audit records are in MySQL, outside the source checkout. Keep the same database variables during redeployment; never drop/reset the production database to update code.

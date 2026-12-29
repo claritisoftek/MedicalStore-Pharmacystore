@@ -201,6 +201,9 @@ test(
             ],
           });
           assert.equal(bill.res.status, 200);
+          const { parties } = (await request("/api/state")).body;
+          assert.equal(parties.find((p) => p.id === supplier).balance, 8000);
+          assert.equal(parties.find((p) => p.id === customer).balance, 0);
         },
       );
       let sale;
@@ -517,6 +520,14 @@ test(
             ).res.status,
             200,
           );
+        },
+      );
+      await t.test(
+        "Listed balances match both transaction ledgers",
+        async () => {
+          const { parties } = (await request("/api/state")).body;
+          assert.equal(parties.find((p) => p.id === customer).balance, 1000);
+          assert.equal(parties.find((p) => p.id === supplier).balance, 7900);
         },
       );
       await t.test(

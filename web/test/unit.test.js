@@ -180,3 +180,35 @@ test("Excel import accepts prefixed SpreadsheetML and reports unreadable files",
     /Document types/,
   );
 });
+
+test("Stock alerts count remaining units and include today and day 90", async () => {
+  const { inventorySummary } = await import("../public/inventory.js");
+  const summary = inventorySummary(
+    [
+      { id: 1, sellable: "9", reorder: 9 },
+      { id: 2, sellable: "0", reorder: 0 },
+    ],
+    [
+      { product_id: 1, expiry: "2027-04-02", quantity: 5 },
+      { product_id: 1, expiry: "2027-04-01", quantity: 3 },
+      { product_id: 1, expiry: "2027-01-01", quantity: 1 },
+      { product_id: 1, expiry: "2026-12-31", quantity: 2 },
+      { product_id: 2, expiry: "2027-01-01", quantity: 0 },
+    ],
+    "2027-01-01",
+  );
+  assert.deepEqual(summary.get(1), {
+    low: true,
+    out: false,
+    expired: 2,
+    expiry: 4,
+    next: "2027-01-01",
+  });
+  assert.deepEqual(summary.get(2), {
+    low: true,
+    out: true,
+    expired: 0,
+    expiry: 0,
+    next: null,
+  });
+});

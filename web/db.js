@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import mysql from "mysql2/promise";
 export function createPool(env = process.env) {
   if (!env.DB_NAME || !env.DB_USER)
@@ -10,6 +11,9 @@ export function createPool(env = process.env) {
     user: env.DB_USER,
     password: env.DB_PASSWORD || "",
     database: env.DB_NAME,
+    serverPublicKey: env.DB_SERVER_PUBLIC_KEY_PATH
+      ? readFileSync(env.DB_SERVER_PUBLIC_KEY_PATH, "utf8")
+      : undefined,
     connectionLimit: 5,
     charset: "utf8mb4",
     supportBigNumbers: true,
