@@ -310,10 +310,16 @@ test("Large catalogues keep exact scans accessible and filter stock by expiry", 
       sellable: i === 0 ? "0" : "5",
       reorder: 1,
     }));
-    data.batches = [
-      { product_id: 1, quantity: 5, expiry: "2026-12-31" },
-      { product_id: 2, quantity: 5, expiry: "2027-01-01" },
-    ];
+    Object.assign(data.products[0], {
+      expired: 5,
+      expiring: 0,
+      next_expiry: null,
+    });
+    Object.assign(data.products[1], {
+      expired: 0,
+      expiring: 5,
+      next_expiry: data.today,
+    });
     await route.fulfill({ response, json: data });
   });
   await openCounter(page);
@@ -334,4 +340,115 @@ test("Large catalogues keep exact scans accessible and filter stock by expiry", 
       key === "expiry" ? "Item 1" : "Item 0",
     );
   }
+});
+
+async function interruptSave(page, path) {
+  const bodies = [];
+  await page.route("**/api/" + path, async (route) => {
+    bodies.push(route.request().postDataJSON());
+    if (bodies.length === 1) {
+      const response = await route.fetch();
+      expect(response.ok()).toBeTruthy();
+      await route.fulfill({
+        status: 502,
+        contentType: "text/html",
+        body: "Lost response",
+      });
+    } else await route.continue();
+  });
+  await page.locator("#dialog-form button[type=submit]").click();
+  await expect(page.locator("#dialog-error")).toContainText(
+    "Save not confirmed",
+  );
+  await expect(page.locator("#dialog-form .form-grid")).toHaveAttribute(
+    "inert",
+    "",
+  );
+  const refreshed = page.waitForResponse("**/api/state");
+  await page.getByRole("button", { name: "Retry same save" }).click();
+  await refreshed;
+  await expect(page.locator("#modal")).not.toBeVisible();
+  expect(bodies).toHaveLength(2);
+  expect(bodies[0].request_key).toBeTruthy();
+  expect(bodies[0]).toEqual(bodies[1]);
+}
+
+test("Lost bill, payment and expense responses can be retried without posting twice", async ({
+  page,
+}) => {
+  await openCounter(page);
+  const state = async () => await (await page.request.get("/api/state")).json();
+  const before = await state();
+  await page.locator("[data-page=Purchases]").click();
+  await page.locator("[data-action=purchase]").click();
+  await page.getByLabel("Vendor bill reference").fill("UI-RETRY");
+  await page.getByLabel("Batch", { exact: true }).fill("UI-RETRY");
+  await page.getByLabel("Expiry", { exact: true }).fill("2099-01-01");
+  await page.getByLabel("Unit cost (PKR)").fill("2");
+  await page.getByRole("button", { name: "Add batch to bill" }).click();
+  await interruptSave(page, "purchases");
+  const saved = await state();
+  expect(saved.purchases.length).toBe(before.purchases.length + 1);
+  expect(Number(saved.products[0].stock)).toBe(
+    Number(before.products[0].stock) + 1,
+  );
+  await page.locator("[data-page=Suppliers]").click();
+  await page.locator("[data-action=payment]").first().click();
+  await page.getByLabel("Payment (PKR)").fill("1");
+  await interruptSave(page, "payments");
+  const vendor = (s) => s.parties.find((p) => p.kind === "Supplier").balance;
+  expect(vendor(await state())).toBe(vendor(saved) - 100);
+  await page.locator("[data-page=Expenses]").click();
+  await page.locator("[data-action=expense]").click();
+  await page.getByLabel("Category", { exact: true }).fill("Packaging");
+  await page.getByLabel("Amount (PKR)").fill("2");
+  await interruptSave(page, "expenses");
+  expect((await state()).expenses.length).toBe(before.expenses.length + 1);
+});
+
+test("Batch details load on demand and show a single audited recount after retry", async ({
+  page,
+}) => {
+  let reads = 0;
+  page.on("request", (r) => {
+    if (r.url().endsWith("/batches")) reads++;
+  });
+  await openCounter(page);
+  await page.locator("[data-page=Stock]").click();
+  const open = async () => {
+    await page.locator("[name=stock-search]").fill("IMPORTED");
+    await page.locator("[data-action=batches]").click();
+    await expect(page.locator("#modal")).toContainText("OPENING");
+  };
+  expect(reads).toBe(0);
+  await open();
+  expect(reads).toBe(1);
+  await page
+    .locator("#modal tr")
+    .filter({ hasText: "OPENING" })
+    .getByText("Adjust", { exact: true })
+    .click();
+  await page.getByLabel("Reason", { exact: true }).selectOption("Recount");
+  await page.getByLabel("Counted quantity").fill("26");
+  await page.getByLabel("Adjustment note").fill("Shelf count verified");
+  await expect(page.locator("#stock-change")).toContainText("New quantity 26");
+  await interruptSave(page, "adjustments");
+  await open();
+  await expect(
+    page.getByText("Shelf count verified", { exact: true }),
+  ).toHaveCount(1);
+  await expect(
+    page.locator("#modal tr").filter({ hasText: "Shelf count verified" }),
+  ).toContainText("Admin");
+  await expect(
+    page
+      .locator("#modal tr")
+      .filter({ hasText: "OPENING" })
+      .first()
+      .locator('[data-label="On hand"]'),
+  ).toHaveText("26");
+  await page.screenshot({
+    path: "web/test-output/screenshots/stock-adjustments.png",
+  });
+  await page.keyboard.press("Escape");
 });

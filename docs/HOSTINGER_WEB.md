@@ -50,6 +50,14 @@ Official Hostinger references:
 - **Expenses / Reports:** record expenses and run date-range revenue, cost of goods, operating-result and cash-movement reports. Figures use PKR paisa integers; Pakistan calendar dates are used server-side.
 - **Administration** lets authorized users update the company profile, manage accounts, download backups and review recent activity. Only Admins can manage other Admins or restore backups. Changing one's password signs out all of that user's sessions. Sessions expire after eight hours and persist in MySQL across server restarts.
 
+## Safe retries and stock corrections
+
+If a vendor bill, payment, expense or adjustment shows **Save not confirmed**, keep the dialog open and choose **Retry same save**. The browser resends the frozen values with the original request key. Closing the dialog, reloading the page or starting a new form loses that pending request. Check the affected records before re-entering a transaction.
+
+Admins and Managers can open **Stock → Batches → Adjust**. Choose Damage or Expiry and enter the number removed. Expiry is available after the expiry date. For a recount, enter the physical count, including zero if the shelf is empty. Review the new quantity and signed change, enter an explanatory note and choose **Record adjustment**. If someone changed stock while the dialog was open, reopen Batches and count again.
+
+Batches shows the original quantity, posted sales, net adjustments and remaining units. Cancelled sales do not reduce stock. If the calculated quantity differs from on-hand units, adjustments are blocked pending review. Corrections remain in batch history and backups. An adjustment does not revise the purchase amount or book a financial write-off.
+
 ## Printer behavior
 Receipts support 58 mm, 80 mm and A4 browser layouts. Vendor bills, statements and reports use A4. Use **Print / Save PDF** and choose the matching paper size in the browser and installed printer driver. Browser security requires the user's print dialog; silent Windows native printing is a desktop-only feature. No remote host can directly control a customer's USB printer. Actual thermal roll margins/height, A4 output and barcode scanner hardware require device acceptance checks.
 
@@ -72,13 +80,19 @@ The Windows SQLite database and web MySQL database are **separate**. They do not
 - Browser templates escape business text. Logos are size/pixel-limited, decoded, resized and re-encoded as PNG; external logo URLs/SVG uploads are not accepted.
 - Run one application instance for in-memory login rate-limit consistency; sessions and accounting transactions themselves are database-backed. Add a shared rate-limit store before scaling to multiple independent instances.
 - Keep pinned dependencies and lockfile; run `npm ci`, `npm run build`, `npm test`, `npm audit`. Run full tests with a dedicated MySQL database name ending `_test` and `RUN_DB_TESTS=1`. Tests erase that test database's application tables, never run against production.
-- Database schema version is `web_meta.version=2`; version 1 is upgraded additively with a safety snapshot. See [production 1.1 changes](PRODUCTION_1_1.md) for current roles, fields, migration and compatibility details. Future changes need explicit tested migrations. Existing installations are never auto-reset.
+- Schema version 3 adds `stock_adjustments` and `operation_requests`. On startup, populated v1 and v2 databases receive a safety snapshot before the version update. Make an independent backup before upgrading, stop older workers and reload all browser tabs after deployment. Old clients without request keys cannot post bills, payments or expenses. Version 3 restores accept v1 and v2 backups with empty adjustment and retry histories. Do not run an older app against a v3 database.
 - `web/service.js`: business transaction logic. `web/db.js`: schema and connection boundary. `server.js`: authentication, routes and deployment entry. `web/public/`: responsive UI/print controls. `web/printing.js`: escaped documents. `web/test/`: Node tests. `web/browser/`: browser acceptance checks. `.github/workflows/test-web.yml`: MySQL integration and browser CI.
 
 ## Scope and acceptance limits
 Hosted app requires internet; offline Windows operation remains available in the desktop release. Multi-user browser access shares one pharmacy database (not separate tenants). There is no offline sync, pack conversion, tax/FBR integration, prescription register, partial returns or purchase amendments. Prices are generic PKR amounts. List views show the latest 200 sales, vendor bills and expenses, latest 100 audit events; date-range reports include all matching database records. Physical printers, production Hostinger runtime, clean Windows devices and customer acceptance must be verified after deployment; a GitHub CI result does not claim those checks.
 
 ## API map for later changes
+
+Send a fresh UUID in `request_key` for each new purchase, payment, expense or adjustment. Retry the same operation with the original key and identical JSON values. Successful writes return the record ID. Reusing a key with a different user, operation or payload fails.
+
+`POST /api/adjustments` accepts `batch_id`, `expected_quantity`, signed integer `delta`, `reason` (Damage, Expiry or Recount), `note` and `request_key`. For a recount, the browser converts the physical count into the signed difference. The server checks it against the current batch.
+
+
 All mutation routes accept JSON; after login they also require the session cookie, exact `APP_URL` Origin and `X-CSRF-Token`. Money sent to the API is a PKR decimal string; stored/returned monetary values are integer paisa. Browser requests use `web/public/app.js`'s `api()` helper. No arbitrary SQL/query endpoint is exposed.
 
 | Routes | Access / purpose |
@@ -89,7 +103,8 @@ All mutation routes accept JSON; after login they also require the session cooki
 | `GET /api/state` | Role-filtered UI data; no password hashes or session tokens |
 | `POST /api/sales` | Both roles; lines, customer, discount, tender, checkout request key and displayed subtotal |
 | `POST /api/parties` | Both roles for customers; Admin for suppliers |
-| `POST /api/products`, `/api/purchases`, `/api/payments`, `/api/expenses` | Admin business mutations |
+| `POST /api/products`, `/api/purchases`, `/api/payments`, `/api/expenses` | Admin and Manager business operations |
+| `GET /api/products/:id/batches`, `POST /api/adjustments` | Admin and Manager batch reconciliation and adjustments |
 | `POST /api/sales/:id/void` | Admin; complete same-day cancellation only |
 | `GET /api/report`, `/api/statement/:id` | Admin financial reporting |
 | `POST /api/profile`, `/api/users` | Admin branding / account creation |

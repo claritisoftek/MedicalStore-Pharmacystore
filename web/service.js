@@ -92,11 +92,121 @@ export const tables = [
   "expenses",
   "audit",
   "imports",
+  "stock_adjustments",
+  "operation_requests",
 ];
+const operationTables = {
+  purchase: "purchases",
+  payment: "payments",
+  expense: "expenses",
+  adjustment: "stock_adjustments",
+};
+function fingerprint(body) {
+  return digest(
+    JSON.stringify(body, (_, value) =>
+      value && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(
+            Object.keys(value)
+              .sort()
+              .map((key) => [key, value[key]]),
+          )
+        : value,
+    ),
+  );
+}
+function validateMovement(reason, delta, expiry, created) {
+  assert(
+    ["Damage", "Expiry", "Recount"].includes(reason),
+    "Choose a stock adjustment reason",
+  );
+  assert(
+    Number.isSafeInteger(delta) && delta !== 0 && Math.abs(delta) <= 100000000,
+    "Enter a non-zero whole stock change",
+  );
+  assert(
+    reason === "Recount" || delta < 0,
+    "Damage and expiry can only remove stock",
+  );
+  assert(
+    reason !== "Expiry" || expiry < created.slice(0, 10),
+    "This batch has not expired",
+  );
+}
+function validateStock(data) {
+  const posted = new Set(
+    data.sales.filter((s) => s.status === "Posted").map((s) => s.id),
+  );
+  const quantities = new Map(
+    data.batches.map((b) => [b.id, b.original_quantity]),
+  );
+  const expiry = new Map(data.batches.map((b) => [b.id, b.expiry]));
+  for (const line of data.sale_lines) {
+    if (posted.has(line.sale_id))
+      quantities.set(
+        line.batch_id,
+        quantities.get(line.batch_id) - line.quantity,
+      );
+  }
+  for (const a of data.stock_adjustments) {
+    assert(
+      typeof a.created === "string" && a.operator_name && text(a.note, 500),
+      "Invalid stock adjustment",
+    );
+    date(a.created.slice(0, 10));
+    validateMovement(a.reason, a.delta, expiry.get(a.batch_id), a.created);
+    quantities.set(a.batch_id, quantities.get(a.batch_id) + a.delta);
+  }
+  for (const b of data.batches)
+    assert(
+      Number.isSafeInteger(b.quantity) &&
+        b.quantity >= 0 &&
+        b.quantity === quantities.get(b.id),
+      "Batch quantity does not match stock movements",
+    );
+  const ids = new Map(
+    Object.entries(operationTables).map(([key, table]) => [
+      key,
+      new Set(data[table].map((row) => row.id)),
+    ]),
+  );
+  for (const r of data.operation_requests)
+    assert(
+      ids.get(r.operation)?.has(r.result_id) &&
+        /^[a-zA-Z0-9-]{16,90}$/.test(r.request_key) &&
+        /^[a-f0-9]{64}$/.test(r.fingerprint),
+      "Invalid operation receipt in backup",
+    );
+}
 export function prescription(value) {
   if (value === 1 || /^(yes|true|1)$/i.test(String(value))) return 1;
   if (value === 0 || /^(no|false|0)$/i.test(String(value))) return 0;
   assert(false, "Select prescription required: Yes or No");
+}
+// Read under the history snapshot or the writer lock. Exclude voided sales.
+async function batchBalances(c, id, byProduct) {
+  const list = await rows(
+    c,
+    `SELECT b.*,
+    COALESCE((SELECT SUM(l.quantity) FROM sale_lines l JOIN sales s ON s.id=l.sale_id
+      WHERE l.batch_id=b.id AND s.status='Posted'),0) sold,
+    COALESCE((SELECT SUM(a.delta) FROM stock_adjustments a WHERE a.batch_id=b.id),0) adjusted
+    FROM batches b WHERE ${byProduct ? "b.product_id" : "b.id"}=? ORDER BY b.expiry,b.id`,
+    [id],
+  );
+  for (const b of list) {
+    b.sold = Number(b.sold);
+    b.adjusted = Number(b.adjusted);
+    b.expected = b.original_quantity - b.sold + b.adjusted;
+  }
+  return list;
+}
+async function insertGroup(c, statement, values) {
+  const placeholders = "(" + values[0].map(() => "?").join(",") + ")";
+  await rows(
+    c,
+    statement + " VALUES " + values.map(() => placeholders).join(","),
+    values.flat(),
+  );
 }
 export class Service {
   constructor(pool) {
@@ -160,12 +270,109 @@ export class Service {
       user: { id: user.id, username: user.username, role: user.role },
     };
   }
-  async inventory() {
+  async inventory(today = day(), details = false) {
+    const end = new Date(today + "T00:00:00Z");
+    end.setUTCDate(end.getUTCDate() + 90);
+    const summary = details
+      ? `,
+      COALESCE(SUM(CASE WHEN b.expiry < ? THEN b.quantity ELSE 0 END),0) expired,
+      COALESCE(SUM(CASE WHEN b.expiry BETWEEN ? AND ? THEN b.quantity ELSE 0 END),0) expiring,
+      MIN(CASE WHEN b.expiry >= ? AND b.quantity > 0 THEN b.expiry END) next_expiry`
+      : "";
     return rows(
       this.pool,
-      `SELECT p.*,COALESCE(SUM(b.quantity),0) stock,COALESCE(SUM(CASE WHEN b.expiry>=? THEN b.quantity ELSE 0 END),0) sellable FROM products p LEFT JOIN batches b ON b.product_id=p.id WHERE p.active=1 GROUP BY p.id ORDER BY p.name`,
-      [day()],
+      `SELECT p.*,COALESCE(SUM(b.quantity),0) stock,
+      COALESCE(SUM(CASE WHEN b.expiry>=? THEN b.quantity ELSE 0 END),0) sellable
+      ${summary} FROM products p LEFT JOIN batches b ON b.product_id=p.id
+      WHERE p.active=1 GROUP BY p.id ORDER BY p.name`,
+      details
+        ? [today, today, today, end.toISOString().slice(0, 10), today]
+        : [today],
     );
+  }
+  async batchHistory(productId) {
+    const id = integer(productId, 1);
+    return tx(this.pool, async (c) => {
+      const batches = await batchBalances(c, id, true);
+      const adjustments = await rows(
+        c,
+        `SELECT a.*,b.batch FROM stock_adjustments a
+        JOIN batches b ON b.id=a.batch_id WHERE b.product_id=? ORDER BY a.id DESC`,
+        [id],
+      );
+      return { batches, adjustments };
+    });
+  }
+  // Check the request key under the same write lock as the ledger entry.
+  async recordOnce(user, operation, body, apply) {
+    const key = body.request_key;
+    assert(
+      typeof key === "string" && /^[a-zA-Z0-9-]{16,90}$/.test(key),
+      "A unique request key is required",
+    );
+    const hash = fingerprint(body);
+    return this.write(user, async (c) => {
+      const [saved] = await rows(
+        c,
+        "SELECT * FROM operation_requests WHERE request_key=?",
+        [key],
+      );
+      if (saved) {
+        assert(
+          saved.operation === operation &&
+            saved.user_id === user.id &&
+            saved.fingerprint === hash,
+          "Request key already used for a different transaction",
+        );
+        return saved.result_id;
+      }
+      const id = await apply(c);
+      await rows(
+        c,
+        "INSERT INTO operation_requests(request_key,operation,user_id,fingerprint,result_id) VALUES(?,?,?,?,?)",
+        [key, operation, user.id, hash, id],
+      );
+      return id;
+    });
+  }
+  async adjust(user, v) {
+    return this.recordOnce(user, "adjustment", v, async (c) => {
+      const id = integer(v.batch_id, 1),
+        expected = integer(v.expected_quantity);
+      const [batch] = await batchBalances(c, id, false);
+      assert(batch, "Unknown batch");
+      assert(
+        batch.quantity === batch.expected,
+        "Stock does not match recorded movements. Review this batch before adjusting.",
+      );
+      assert(
+        batch.quantity === expected,
+        "Stock changed. Reopen Batches and check the count.",
+      );
+      const created = now(),
+        note = text(v.note, 500);
+      assert(note, "Enter a reason for this adjustment");
+      validateMovement(v.reason, v.delta, batch.expiry, created);
+      const quantity = batch.quantity + v.delta;
+      assert(
+        quantity >= 0 && quantity <= 100000000,
+        "Resulting batch quantity is outside the allowed range",
+      );
+      const result = await rows(
+        c,
+        `INSERT INTO stock_adjustments(created,batch_id,user_id,operator_name,reason,note,delta)
+        VALUES(?,?,?,?,?,?,?)`,
+        [created, id, user.id, user.username, v.reason, note, v.delta],
+      );
+      await rows(c, "UPDATE batches SET quantity=? WHERE id=?", [quantity, id]);
+      await this.audit(
+        c,
+        user,
+        "Stock adjustment",
+        `#${result.insertId} · Batch #${id} · ${v.reason} · ${batch.quantity} → ${quantity}`,
+      );
+      return result.insertId;
+    });
   }
   async product(user, v, c = null) {
     const run = async (db) => {
@@ -328,7 +535,7 @@ export class Service {
     );
   }
   async purchase(user, v) {
-    return this.write(user, async (c) => {
+    return this.recordOnce(user, "purchase", v, async (c) => {
       await this.checkParty(c, v.supplier_id, "Supplier");
       const reference = text(v.reference);
       assert(
@@ -516,32 +723,34 @@ export class Service {
     return list;
   }
   async payment(user, v) {
-    return this.write(user, async (c) => {
+    return this.recordOnce(user, "payment", v, async (c) => {
       const id = integer(v.party_id, 1),
         amount = money(v.amount);
       assert(
         amount > 0 && amount <= (await this.balance(c, id)),
         "Payment must be positive and no more than the balance",
       );
-      await rows(
+      const result = await rows(
         c,
         "INSERT INTO payments(created,party_id,amount,note) VALUES(?,?,?,?)",
         [now(), id, amount, text(v.note || "", 1000)],
       );
       await this.audit(c, user, "Payment", id);
+      return result.insertId;
     });
   }
   async expense(user, v) {
     const amount = money(v.amount),
       category = text(v.category, 100);
     assert(amount > 0 && category, "Category and positive amount required");
-    return this.write(user, async (c) => {
-      await rows(
+    return this.recordOnce(user, "expense", v, async (c) => {
+      const result = await rows(
         c,
         "INSERT INTO expenses(created,category,note,amount) VALUES(?,?,?,?)",
         [now(), category, text(v.note || "", 1000), amount],
       );
       await this.audit(c, user, "Expense", category);
+      return result.insertId;
     });
   }
   async void(user, id) {
@@ -747,14 +956,72 @@ export class Service {
           .length,
         "This workbook was already imported",
       );
-      for (const v of list) {
-        const [p] = await rows(c, "SELECT * FROM products WHERE sku=?", [
-          v.sku,
-        ]);
-        let pid = p?.id;
-        if (p) {
+      // Bound statement size and keep the write lock across the entire workbook.
+      for (let i = 0; i < list.length; i += 200) {
+        const group = list.slice(i, i + 200);
+        const unique = new Map(group.map((v) => [v.sku, v]));
+        const skus = [...unique.keys()];
+        const lookup = async () => {
+          const products = await rows(
+            c,
+            `SELECT * FROM products WHERE sku IN (${skus.map(() => "?").join(",")})`,
+            skus,
+          );
+          const map = new Map(products.map((p) => [p.sku, p]));
+          // MySQL collations may match a differently spelled existing SKU.
+          if (products.some((p) => !unique.has(p.sku))) {
+            for (const sku of skus)
+              if (!map.has(sku)) {
+                const [match] = await rows(
+                  c,
+                  "SELECT * FROM products WHERE sku=?",
+                  [sku],
+                );
+                if (match) map.set(sku, match);
+              }
+          }
+          return map;
+        };
+        let products = await lookup();
+        const added = skus.filter((sku) => !products.has(sku));
+        if (added.length) {
+          await insertGroup(
+            c,
+            "INSERT INTO products(sku,name,barcode,category,price,reorder,brand,prescription,variant)",
+            added.map((sku) => {
+              const v = unique.get(sku);
+              return [
+                sku,
+                v.name,
+                v.barcode || null,
+                v.category,
+                money(v.price),
+                integer(v.reorder),
+                v.brand,
+                v.prescription,
+                v.variant,
+              ];
+            }),
+          );
+          // Resolve real IDs instead of assuming consecutive auto-increment values.
+          products = await lookup();
+          const created = now();
+          await insertGroup(
+            c,
+            "INSERT INTO audit(created,user_id,action,detail)",
+            added.map((sku) => [
+              created,
+              user.id,
+              "Save product",
+              String(products.get(sku).id),
+            ]),
+          );
+        }
+        const batches = group.map((v) => {
+          const p = products.get(v.sku);
           assert(
-            p.name === v.name &&
+            p &&
+              p.name === v.name &&
               p.price === money(v.price) &&
               (p.barcode || "") === v.barcode &&
               p.category === v.category &&
@@ -764,18 +1031,13 @@ export class Service {
               p.variant === v.variant,
             "Existing medicine differs from workbook: " + v.sku,
           );
-        } else pid = await this.product(user, v, c);
-        await rows(
+          const quantity = integer(v.quantity, 1);
+          return [p.id, v.batch, v.expiry, quantity, money(v.cost), quantity];
+        });
+        await insertGroup(
           c,
-          "INSERT INTO batches(product_id,purchase_id,batch,expiry,quantity,cost,original_quantity) VALUES(?,NULL,?,?,?,?,?)",
-          [
-            pid,
-            v.batch,
-            v.expiry,
-            integer(v.quantity, 1),
-            money(v.cost),
-            integer(v.quantity, 1),
-          ],
+          "INSERT INTO batches(product_id,batch,expiry,quantity,cost,original_quantity)",
+          batches,
         );
       }
       await rows(
@@ -791,7 +1053,7 @@ export class Service {
     const data = {};
     for (const table of tables)
       data[table] = await rows(c, `SELECT * FROM \`${table}\``);
-    return { format: "pharmacy-web", version: 2, created: now(), data };
+    return { format: "pharmacy-web", version: 3, created: now(), data };
   }
   async backup(user) {
     return this.write(user, async (c) => {
@@ -807,7 +1069,7 @@ export class Service {
     assert(verify(password, u.password), "Current password required");
     assert(
       backup?.format === "pharmacy-web" &&
-        [1, 2].includes(backup.version) &&
+        [1, 2, 3].includes(backup.version) &&
         backup.data,
       "Unsupported web backup",
     );
@@ -817,6 +1079,10 @@ export class Service {
       for (const p of backup.data.products || [])
         Object.assign(p, { brand: "", prescription: null, variant: "" });
       for (const p of backup.data.parties || []) p.active = 1;
+    }
+    if (backup.version < 3) {
+      backup.data.stock_adjustments = [];
+      backup.data.operation_requests = [];
     }
     for (const table of tables)
       assert(
@@ -833,13 +1099,7 @@ export class Service {
         /^[a-f0-9]{32}:[a-f0-9]{64}$/.test(u.password),
         "Invalid account password hash in backup",
       );
-    for (const b of backup.data.batches)
-      assert(
-        Number.isSafeInteger(b.quantity) &&
-          b.quantity >= 0 &&
-          b.quantity <= b.original_quantity,
-        "Invalid batch quantity in backup",
-      );
+    validateStock(backup.data);
     const saleTotals = new Map(),
       purchaseTotals = new Map();
     for (const l of backup.data.sale_lines)

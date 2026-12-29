@@ -181,8 +181,9 @@ export async function createApp(pool, env = process.env) {
   app.get("/api/state", async (req, res) => {
     const isAdmin = ["Admin", "Manager"].includes(req.user.role);
     const isIT = ["Admin", "IT"].includes(req.user.role);
+    const today = day();
     const [products, parties, profile, sales] = await Promise.all([
-      req.user.role === "IT" ? [] : svc.inventory(),
+      req.user.role === "IT" ? [] : svc.inventory(today, isAdmin),
       req.user.role === "IT" ? [] : svc.parties(),
       rows(pool, "SELECT * FROM settings"),
       req.user.role === "IT"
@@ -201,7 +202,7 @@ export async function createApp(pool, env = process.env) {
         counter: req.user.role !== "IT",
         restore: req.user.role === "Admin",
       },
-      today: day(),
+      today,
       products,
       parties: parties.filter((p) => isAdmin || p.kind === "Customer"),
       profile: Object.fromEntries(profile.map((p) => [p.key, p.value])),
@@ -211,10 +212,6 @@ export async function createApp(pool, env = process.env) {
             purchases: await rows(
               pool,
               "SELECT v.*,p.name supplier FROM purchases v JOIN parties p ON p.id=v.supplier_id ORDER BY v.id DESC LIMIT 200",
-            ),
-            batches: await rows(
-              pool,
-              "SELECT b.*,p.name FROM batches b JOIN products p ON p.id=b.product_id ORDER BY expiry,id",
             ),
             expenses: await rows(
               pool,
@@ -240,6 +237,12 @@ export async function createApp(pool, env = process.env) {
         : {}),
     });
   });
+  app.get("/api/products/:id/batches", business, async (req, res) =>
+    res.json(await svc.batchHistory(req.params.id)),
+  );
+  app.post("/api/adjustments", business, async (req, res) =>
+    res.json({ id: await svc.adjust(req.user, req.body) }),
+  );
   app.post("/api/products", business, async (req, res) =>
     res.json({ id: await svc.product(req.user, req.body) }),
   );
@@ -257,12 +260,10 @@ export async function createApp(pool, env = process.env) {
     res.json({ ok: true });
   });
   app.post("/api/payments", business, async (req, res) => {
-    await svc.payment(req.user, req.body);
-    res.json({ ok: true });
+    res.json({ ok: true, id: await svc.payment(req.user, req.body) });
   });
   app.post("/api/expenses", business, async (req, res) => {
-    await svc.expense(req.user, req.body);
-    res.json({ ok: true });
+    res.json({ ok: true, id: await svc.expense(req.user, req.body) });
   });
   app.get("/api/report", business, async (req, res) =>
     res.json(await svc.report(String(req.query.from), String(req.query.to))),

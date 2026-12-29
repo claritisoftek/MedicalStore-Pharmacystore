@@ -24,7 +24,7 @@ test(
       await rows(pool, `DELETE FROM \`${table}\``);
     await rows(pool, "DELETE FROM web_backups");
     await t.test(
-      "Version 1 migration preserves records and is repeatable",
+      "Versions 1 and 2 migrate once with safety snapshots",
       async () => {
         await pool.query(
           "ALTER TABLE products DROP COLUMN brand, DROP COLUMN prescription, DROP COLUMN variant",
@@ -60,6 +60,18 @@ test(
             )
           )[0].active,
           1,
+        );
+        await rows(pool, "UPDATE web_meta SET version=2");
+        await initialize(pool);
+        await initialize(pool);
+        assert.equal(
+          (await rows(pool, "SELECT version FROM web_meta"))[0].version,
+          3,
+        );
+        assert.equal((await rows(pool, "SELECT * FROM web_backups")).length, 2);
+        assert.equal(
+          (await rows(pool, "SELECT sku FROM products"))[0].sku,
+          "LEGACY",
         );
         await rows(pool, "DELETE FROM web_backups");
         await rows(pool, "DELETE FROM products");
@@ -180,6 +192,7 @@ test(
           ).body.id;
           assert(pid && supplier && customer);
           const bill = await request("/api/purchases", {
+            request_key: randomUUID(),
             supplier_id: supplier,
             reference: "Bill-1",
             paid: "0",
@@ -330,6 +343,7 @@ test(
           assert.equal(
             (
               await request("/api/payments", {
+                request_key: randomUUID(),
                 party_id: customer,
                 amount: "20",
                 note: "Too much",
@@ -340,6 +354,7 @@ test(
           assert.equal(
             (
               await request("/api/payments", {
+                request_key: randomUUID(),
                 party_id: customer,
                 amount: "2.50",
                 note: "Collection",
@@ -354,6 +369,7 @@ test(
           assert.equal(
             (
               await request("/api/expenses", {
+                request_key: randomUUID(),
                 category: "Rent",
                 amount: "10",
                 note: "Test",
@@ -420,6 +436,82 @@ test(
         },
       );
       await t.test(
+        "Bulk import checks every repeated SKU and rolls back earlier groups on a late conflict",
+        async () => {
+          const book = new ExcelJS.Workbook(),
+            sheet = book.addWorksheet("Stock");
+          sheet.addRow([
+            "sku",
+            "name",
+            "barcode",
+            "category",
+            "price",
+            "reorder",
+            "batch",
+            "expiry",
+            "quantity",
+            "cost",
+            "brand",
+            "prescription",
+            "variant",
+          ]);
+          for (let i = 0; i < 201; i++)
+            sheet.addRow([
+              "BULK",
+              "Wholesale medicine",
+              "",
+              "Medicine",
+              12,
+              5,
+              "Group" + i,
+              "2099-12-31",
+              10,
+              5,
+              "Brand",
+              "no",
+              "",
+            ]);
+          sheet.getCell("B202").value = "Different medicine";
+          const apply = async () =>
+            request("/api/import/apply", {
+              file: Buffer.from(await book.xlsx.writeBuffer()).toString(
+                "base64",
+              ),
+            });
+          assert.equal((await apply()).res.status, 400);
+          assert.equal(
+            (await rows(pool, "SELECT id FROM products WHERE sku='BULK'"))
+              .length,
+            0,
+          );
+          assert.equal(
+            (
+              await rows(
+                pool,
+                "SELECT id FROM batches WHERE batch LIKE 'Group%'",
+              )
+            ).length,
+            0,
+          );
+          sheet.getCell("B202").value = "Wholesale medicine";
+          assert.equal((await apply()).body.rows, 201);
+          assert.equal(
+            (await rows(pool, "SELECT id FROM products WHERE sku='BULK'"))
+              .length,
+            1,
+          );
+          assert.equal(
+            (
+              await rows(
+                pool,
+                "SELECT id FROM batches WHERE batch LIKE 'Group%'",
+              )
+            ).length,
+            201,
+          );
+        },
+      );
+      await t.test(
         "Cashier authorization is enforced by the server",
         async () => {
           await request("/api/users", {
@@ -442,6 +534,11 @@ test(
             "/api/users",
           ])
             assert.equal((await request(path, {})).res.status, 403);
+          assert.equal(
+            (await request(`/api/products/${pid}/batches`)).res.status,
+            403,
+          );
+          assert.equal((await request("/api/adjustments", {})).res.status, 403);
           assert.equal((await request("/api/backup")).res.status, 403);
           assert(
             !(await request("/api/state")).body.parties.some(
@@ -513,6 +610,7 @@ test(
           assert.equal(
             (
               await request("/api/payments", {
+                request_key: randomUUID(),
                 party_id: supplier,
                 amount: "1",
                 note: "Vendor payment test",
@@ -576,13 +674,22 @@ test(
           assert.equal((await request("/api/backup")).res.status, 403);
           assert.equal((await request("/api/users", {})).res.status, 403);
           const managerState = (await request("/api/state")).body;
-          assert(managerState.batches);
+          assert(!managerState.batches);
+          assert.equal(
+            (await request(`/api/products/${pid}/batches`)).res.status,
+            200,
+          );
           assert(!managerState.users);
           assert(!managerState.audit);
           await signin("IT");
           const itState = (await request("/api/state")).body;
           assert(itState.users);
           assert(!itState.batches);
+          assert.equal(
+            (await request(`/api/products/${pid}/batches`)).res.status,
+            403,
+          );
+          assert.equal((await request("/api/adjustments", {})).res.status, 403);
           assert.equal(itState.products.length, 0);
           assert.equal(itState.sales.length, 0);
           assert.equal(
@@ -643,10 +750,238 @@ test(
           );
         },
       );
+      const legacyBackup = (await request("/api/backup")).body;
+      const retryExpense = {
+        request_key: randomUUID(),
+        category: "Utilities",
+        amount: "5",
+        note: "Receipt test",
+      };
+      let expenseId;
+      await t.test(
+        "Repeated and concurrent writes post once, including after stock or balances change",
+        async () => {
+          const purchase = {
+            request_key: randomUUID(),
+            supplier_id: supplier,
+            reference: "Retry bill",
+            paid: "0",
+            lines: [
+              {
+                product_id: pid,
+                batch: "RETRY",
+                expiry: "2099-06-30",
+                quantity: 3,
+                cost: "4",
+              },
+            ],
+          };
+          const payment = {
+            request_key: randomUUID(),
+            party_id: customer,
+            amount: "10",
+            note: "Final payment",
+          };
+          for (const [path, payload] of [
+            ["purchases", purchase],
+            ["payments", payment],
+            ["expenses", retryExpense],
+          ]) {
+            const before = (
+              await rows(pool, `SELECT COUNT(*) n FROM ${path}`)
+            )[0].n;
+            const attempts = await Promise.all([
+              request("/api/" + path, payload),
+              request("/api/" + path, payload),
+            ]);
+            const id = attempts[0].body.id;
+            assert(id);
+            for (const r of attempts) {
+              assert.equal(r.res.status, 200);
+              assert.equal(r.body.id, id);
+            }
+            assert.equal((await request("/api/" + path, payload)).body.id, id);
+            assert.equal(
+              (await rows(pool, `SELECT COUNT(*) n FROM ${path}`))[0].n,
+              before + 1,
+            );
+            if (path === "expenses") expenseId = id;
+          }
+          assert.equal(
+            (await request("/api/expenses", { ...retryExpense, amount: "10" }))
+              .res.status,
+            400,
+          );
+          assert.equal(
+            (
+              await request("/api/payments", {
+                ...payment,
+                request_key: retryExpense.request_key,
+              })
+            ).res.status,
+            400,
+          );
+          assert.equal(
+            (
+              await request("/api/expenses", {
+                amount: "1",
+                category: "No key",
+              })
+            ).res.status,
+            400,
+          );
+          const batch = await rows(
+            pool,
+            "SELECT quantity FROM batches WHERE batch='RETRY'",
+          );
+          assert.deepEqual(batch, [{ quantity: 3 }]);
+        },
+      );
+      await t.test(
+        "Stock summaries match remaining units on both sides of the expiry cutoff",
+        async () => {
+          const dates = [-1, 0, 90, 91].map((n) => {
+            const d = new Date(day());
+            d.setUTCDate(d.getUTCDate() + n);
+            return d.toISOString().slice(0, 10);
+          });
+          const svc = new Service(pool);
+          for (const [i, expiry] of dates.entries()) {
+            await rows(
+              pool,
+              "INSERT INTO batches(product_id,batch,expiry,quantity,original_quantity,cost) VALUES(?,?,?,?,?,100)",
+              [pid, "Window" + i, expiry, i + 1, i + 1],
+            );
+          }
+          const state = (await request("/api/state")).body;
+          assert(!("batches" in state));
+          const product = state.products.find((p) => p.id === pid);
+          assert.equal(Number(product.expired), 1);
+          assert.equal(Number(product.expiring), 5);
+          assert.equal(product.next_expiry, day());
+          assert.equal(Number(product.stock) - Number(product.sellable), 1);
+          assert(!("next_expiry" in (await svc.inventory())[0]));
+        },
+      );
+      await t.test(
+        "Adjustments reconcile sales, reversals, recounts, damage and expired units",
+        async () => {
+          const history = async () =>
+            (await request(`/api/products/${pid}/batches`)).body;
+          const { batches } = await history();
+          assert(
+            batches.every(
+              (b) => b.product_id === pid && b.expected === b.quantity,
+            ),
+          );
+          const batch = batches.find((b) => b.batch === "RETRY"),
+            expired = batches.find((b) => b.batch === "Window0");
+          const adjustment = {
+            request_key: randomUUID(),
+            batch_id: batch.id,
+            expected_quantity: 3,
+            reason: "Damage",
+            note: "Broken seal",
+            delta: -1,
+          };
+          for (const invalid of [
+            { delta: 0 },
+            { delta: 1 },
+            { delta: -4 },
+            { delta: -0.5 },
+            { reason: "Expiry" },
+            { reason: "Other" },
+            { note: "" },
+          ]) {
+            assert.equal(
+              (await request("/api/adjustments", { ...adjustment, ...invalid }))
+                .res.status,
+              400,
+            );
+          }
+          const posted = await request("/api/adjustments", adjustment);
+          assert.equal(posted.res.status, 200);
+          assert.equal(
+            (await request("/api/adjustments", adjustment)).body.id,
+            posted.body.id,
+          );
+          assert.equal(
+            (
+              await request("/api/adjustments", {
+                ...adjustment,
+                request_key: randomUUID(),
+              })
+            ).res.status,
+            400,
+          );
+          const recount = {
+            ...adjustment,
+            request_key: randomUUID(),
+            reason: "Recount",
+            note: "Count verified",
+            delta: 3,
+            expected_quantity: 2,
+          };
+          assert.equal(
+            (await request("/api/adjustments", recount)).res.status,
+            200,
+          );
+          assert.equal(
+            (
+              await request("/api/adjustments", {
+                ...adjustment,
+                batch_id: expired.id,
+                expected_quantity: 1,
+                reason: "Expiry",
+                request_key: randomUUID(),
+              })
+            ).res.status,
+            200,
+          );
+          const after = await history();
+          assert.equal(after.adjustments.length, 3);
+          assert(
+            after.adjustments.every(
+              (a) => a.operator_name === "Admin" && a.created && a.note,
+            ),
+          );
+          assert(after.batches.every((b) => b.expected === b.quantity));
+          assert.equal(
+            after.batches.find((b) => b.id === batch.id).quantity,
+            5,
+          );
+          assert.equal(
+            after.batches.find((b) => b.id === expired.id).quantity,
+            0,
+          );
+          assert.equal(
+            (
+              await rows(
+                pool,
+                "SELECT id FROM audit WHERE action='Stock adjustment'",
+              )
+            ).length,
+            3,
+          );
+        },
+      );
       await t.test(
         "Invalid restore rolls back; valid restore retains safety backup and signs out",
         async () => {
           const backup = (await request("/api/backup")).body;
+          assert.equal(backup.version, 3);
+          assert.equal(backup.data.stock_adjustments.length, 3);
+          const badStock = structuredClone(backup);
+          badStock.data.stock_adjustments[0].delta--;
+          assert.equal(
+            (
+              await request("/api/restore", {
+                backup: badStock,
+                password: "test-password",
+              })
+            ).res.status,
+            400,
+          );
           const totalsBroken = structuredClone(backup);
           totalsBroken.data.sales[0].total += 1;
           assert.equal(
@@ -684,7 +1019,13 @@ test(
             (await rows(pool, "SELECT id FROM web_backups")).length,
             1,
           );
-          const legacy = structuredClone(backup);
+          assert.equal(
+            (await rows(pool, "SELECT * FROM stock_adjustments")).length,
+            3,
+          );
+          const legacy = structuredClone(legacyBackup);
+          delete legacy.data.operation_requests;
+          delete legacy.data.stock_adjustments;
           legacy.version = 1;
           for (const p of legacy.data.products) {
             delete p.brand;
@@ -692,12 +1033,37 @@ test(
             delete p.variant;
           }
           for (const p of legacy.data.parties) delete p.active;
-          const relogin = await request("/api/login", {
-            username: "Admin",
-            password: "test-password",
-          });
-          cookie = relogin.res.headers.get("set-cookie").split(";")[0];
-          csrf = relogin.body.csrf;
+          const relogin = async () => {
+            const login = await request("/api/login", {
+              username: "Admin",
+              password: "test-password",
+            });
+            cookie = login.res.headers.get("set-cookie").split(";")[0];
+            csrf = login.body.csrf;
+          };
+          await relogin();
+          assert.equal(
+            (await request("/api/expenses", retryExpense)).body.id,
+            expenseId,
+          );
+          const v2 = structuredClone(legacyBackup);
+          v2.version = 2;
+          delete v2.data.operation_requests;
+          delete v2.data.stock_adjustments;
+          assert.equal(
+            (
+              await request("/api/restore", {
+                backup: v2,
+                password: "test-password",
+              })
+            ).res.status,
+            200,
+          );
+          await relogin();
+          assert.equal(
+            (await rows(pool, "SELECT id FROM stock_adjustments")).length,
+            0,
+          );
           assert.equal(
             (
               await request("/api/restore", {

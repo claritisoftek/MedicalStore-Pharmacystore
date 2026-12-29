@@ -60,18 +60,121 @@ function markSearchResult() {
     r.closest("tr").classList.toggle("selected-result", i === searchIndex),
   );
 }
-function batchTable(list) {
-  return table(
-    ["Medicine", "Batch", "Expiry", "Remaining", "Original", "Unit cost"],
-    list.map((b) => [
-      e(b.name),
-      e(b.batch),
-      `${e(b.expiry)}${b.expiry < state.today ? '<small class="stock-alert">Expired — blocked from sale</small>' : ""}`,
-      b.quantity,
+const signed = (qty) => (qty > 0 ? "+" + qty : String(qty));
+async function showBatches(button) {
+  const p = productById.get(Number(button.dataset.id));
+  const { batches, adjustments } = await api(`/products/${p.id}/batches`);
+  if (!button.isConnected || modal.open) return;
+  const stock = table(
+    [
+      "Batch",
+      "Expiry",
+      "Received",
+      "Sold",
+      "Adjusted",
+      "On hand",
+      "Unit cost",
+      "",
+    ],
+    batches.map((b) => [
+      `${e(b.batch)}<small>#${b.id}</small>`,
+      `${e(b.expiry)}${b.expiry < state.today ? '<small class="stock-alert">Expired · blocked from sale</small>' : ""}`,
       b.original_quantity,
+      b.sold,
+      signed(b.adjusted),
+      b.expected === b.quantity
+        ? b.quantity
+        : `${b.quantity}<small class="stock-alert">Expected ${b.expected}</small>`,
       money(b.cost),
+      `<button type="button" data-adjust="${b.id}" ${b.expected !== b.quantity ? "disabled" : ""}>Adjust</button>`,
     ]),
+    "No batches received.",
   );
+  const history = table(
+    ["Date (PKT)", "Batch", "Change", "Reason", "Operator"],
+    adjustments.map((a) => [
+      timestamp(a.created),
+      `${e(a.batch)} #${a.batch_id}`,
+      signed(a.delta),
+      `${e(a.reason)}<small>${e(a.note)}</small>`,
+      e(a.operator_name),
+    ]),
+    "No adjustments recorded.",
+  );
+  modal.classList.add("batch-history");
+  modal.setAttribute("aria-labelledby", "dialog-title");
+  modal.innerHTML = `<div class="modal-heading"><h2 id="dialog-title">Batches: ${e(p.name)}</h2><button type="button" id="close-history" aria-label="Close">×</button></div>
+    <p class="muted">On hand equals units received minus posted sales plus adjustments.</p>
+    ${stock}<h3>Adjustment history</h3>${history}`;
+  $("#close-history").onclick = () => modal.close();
+  modal.oncancel = null;
+  for (const btn of modal.querySelectorAll("[data-adjust]"))
+    btn.onclick = () => {
+      modal.close();
+      adjustBatch(
+        p,
+        batches.find((b) => b.id === Number(btn.dataset.adjust)),
+      );
+    };
+  modal.showModal();
+}
+function adjustBatch(product, batch) {
+  const reasons = [
+    ["Damage", "Damage"],
+    ["Recount", "Recount"],
+  ];
+  if (batch.expiry < state.today) reasons.push(["Expiry", "Expiry"]);
+  dialog(
+    "Adjust stock",
+    `<p class="full"><strong>${e(product.name)}</strong><br>Batch ${e(batch.batch)} #${batch.id} · Expires ${e(batch.expiry)} · ${batch.quantity} on hand</p>` +
+      select("reason", "Reason", reasons) +
+      field(
+        "units",
+        "Units to remove",
+        "",
+        "number",
+        'required min="1" max="' + batch.quantity + '" step="1"',
+      ) +
+      '<label class="full">Adjustment note<textarea name="note" required maxlength="500"></textarea></label><output class="full" id="stock-change" aria-live="polite"></output>',
+    retryable("/adjustments", (v) => ({
+      batch_id: batch.id,
+      expected_quantity: batch.quantity,
+      reason: v.reason,
+      note: v.note,
+      delta:
+        v.reason === "Recount"
+          ? Number(v.units) - batch.quantity
+          : -Number(v.units),
+    })),
+    "Record adjustment",
+  );
+  const reason = $("[name=reason]", modal),
+    units = $("[name=units]", modal);
+  function preview() {
+    const count = reason.value === "Recount";
+    const after = count
+      ? Number(units.value)
+      : batch.quantity - Number(units.value);
+    $("#stock-change").textContent =
+      units.value && units.validity.valid
+        ? `New quantity ${after} · Change ${signed(after - batch.quantity)}`
+        : "";
+  }
+  reason.onchange = () => {
+    const count = reason.value === "Recount";
+    units.parentElement.firstChild.textContent = count
+      ? "Counted quantity"
+      : "Units to remove";
+    units.min = count ? 0 : 1;
+    units.max = count ? 100000000 : batch.quantity;
+    units.value = "";
+    preview();
+  };
+  units.oninput = preview;
+  if (!batch.quantity) {
+    reason.value = "Recount";
+    reason.onchange();
+  }
 }
 function stockAlerts() {
   const counts = { out: 0, low: 0, expiry: 0, expired: 0 };
@@ -187,9 +290,7 @@ async function api(path, data) {
   try {
     body = await res.json();
   } catch {
-    throw Error(
-      "The server response was interrupted. Retry the same checkout.",
-    );
+    throw Error("The server response was interrupted.");
   }
   if (!res.ok) {
     if (res.status === 401) {
@@ -217,7 +318,59 @@ const partyOptions = (kind) =>
   state.parties
     .filter((p) => p.kind === kind && p.active)
     .map((p) => [p.id, p.name]);
+// Keep the submitted values and key together until the server confirms the write.
+function retryable(path, build = (values) => values) {
+  let pending;
+  return async (values) => {
+    if (!pending)
+      pending = structuredClone({
+        ...build(values),
+        request_key: crypto.randomUUID(),
+      });
+    const form = $("#dialog-form"),
+      grid = $(".form-grid", form);
+    grid.inert = true;
+    const submit = $("button[type=submit]", form);
+    const close = $("#close-dialog"),
+      cancel = $("#cancel-dialog");
+    close.disabled = cancel.disabled = true;
+    modal.oncancel = (ev) => ev.preventDefault();
+    try {
+      return await api(path, pending);
+    } catch (error) {
+      if (error.status === 401) {
+        modal.close();
+        throw error;
+      }
+      if (error.status >= 400 && error.status < 500 && error.status !== 408) {
+        pending = null;
+        grid.inert = false;
+        submit.textContent = submit.dataset.originalLabel;
+        modal.oncancel = null;
+        close.disabled = cancel.disabled = false;
+        throw error;
+      }
+      submit.textContent = "Retry same save";
+      close.disabled = cancel.disabled = false;
+      const abandon = () =>
+        confirm(
+          "This save may have completed. Close and check the records before entering it again?",
+        );
+      modal.oncancel = (ev) => {
+        if (!abandon()) ev.preventDefault();
+      };
+      close.onclick = cancel.onclick = () => {
+        if (abandon()) modal.close();
+      };
+      throw Error(
+        "Save not confirmed. Retry the same save to check it without posting twice.",
+      );
+    }
+  };
+}
 function dialog(title, content, submit, label = "Save") {
+  modal.classList.remove("batch-history");
+  modal.oncancel = null;
   modal.setAttribute("aria-labelledby", "dialog-title");
   modal.innerHTML = `<div class="modal-heading"><h2 id="dialog-title">${e(title)}</h2><button type="button" id="close-dialog" aria-label="Close">×</button></div><form id="dialog-form"><div class="form-grid">${content}</div><p class="error hidden" id="dialog-error" role="alert"></p><div class="actions"><button type="button" id="cancel-dialog">Cancel</button><button class="primary" type="submit">${e(label)}</button></div></form>`;
   $("#close-dialog").onclick = $("#cancel-dialog").onclick = () =>
@@ -225,11 +378,21 @@ function dialog(title, content, submit, label = "Save") {
   $("#dialog-form").onsubmit = async (event) => {
     event.preventDefault();
     const button = $("button[type=submit]", event.target);
+    if (button.disabled) return;
     button.disabled = true;
+    button.dataset.originalLabel = label;
     try {
       await submit(Object.fromEntries(new FormData(event.target)));
       modal.close();
-      if (state && csrf) await refresh();
+      if (state && csrf) {
+        try {
+          await refresh();
+        } catch {
+          return notice(
+            "Saved. Refresh records before entering another transaction.",
+          );
+        }
+      }
       notice("Saved successfully");
     } catch (err) {
       $("#dialog-error").textContent = err.message;
@@ -379,7 +542,7 @@ function renderPage() {
     return;
   }
   if (page === "Stock") {
-    stockSummary = inventorySummary(state.products, state.batches, state.today);
+    stockSummary = inventorySummary(state.products);
     node.innerHTML = `<div class="stock-alerts" role="group" aria-label="Medicine counts across all stock">${stockAlerts()}</div><div class="toolbar"><button class="primary" data-action="medicine">Add medicine</button><button data-action="import">Import Excel</button><a class="button" href="/api/import/template">Download Excel template</a></div><div class="toolbar">${field("stock-search", "Search stock (name, SKU, barcode, brand)", "", "search")}${select("stock-category", "Category", [["", "All categories"], ...[...new Set(state.products.map((p) => p.category))].map((c) => [c, c])])}${select(
       "stock-filter",
       "Show",
@@ -839,15 +1002,7 @@ const actions = {
       },
     );
   },
-  batches: (b) => {
-    const p = state.products.find((p) => p.id === Number(b.dataset.id));
-    dialog(
-      "Batches: " + p.name,
-      `<div class="full">${batchTable(state.batches.filter((x) => x.product_id === p.id))}</div>`,
-      async () => {},
-      "Close",
-    );
-  },
+  batches: showBatches,
   quantity: (b) => {
     editable();
     const l = cart.find((l) => l.product_id === Number(b.dataset.id)),
@@ -990,7 +1145,7 @@ const actions = {
           `required min="0.01" max="${p.balance / 100}" step="0.01"`,
         ) +
         field("note", "Reference / note", "", "text", 'maxlength="1000"'),
-      (v) => api("/payments", { ...v, party_id: p.id }),
+      retryable("/payments", (v) => ({ ...v, party_id: p.id })),
     );
   },
   expense: () =>
@@ -1005,7 +1160,7 @@ const actions = {
           'required min="0.01" step="0.01"',
         ) +
         field("note", "Note", "", "text", 'maxlength="1000"'),
-      (v) => api("/expenses", v),
+      retryable("/expenses"),
     ),
   user: () =>
     dialog(
@@ -1098,13 +1253,12 @@ const actions = {
           "number",
           'required min="0" step="0.01"',
         ),
-      (v) =>
-        api("/purchases", {
-          supplier_id: v.supplier_id,
-          reference: v.reference,
-          paid: v.paid,
-          lines: purchaseLines,
-        }),
+      retryable("/purchases", (v) => ({
+        supplier_id: v.supplier_id,
+        reference: v.reference,
+        paid: v.paid,
+        lines: purchaseLines,
+      })),
       "Save vendor bill",
     );
     $("#add-purchase").onclick = () => {

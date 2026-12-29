@@ -820,3 +820,21 @@ kbd {
     padding: 10px 0;
   }
 }
+
+dialog.batch-history {
+  width: 1000px;
+  overflow-wrap: anywhere;
+}
+.batch-history h2 {
+  min-width: 0;
+}
+.batch-history table {
+  min-width: 660px;
+}
+#stock-change {
+  font-weight: 600;
+  color: var(--green);
+}
+.form-grid[inert] {
+  opacity: 0.7;
+}

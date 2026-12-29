@@ -65,6 +65,10 @@ export async function initialize(pool) {
       "id INT AUTO_INCREMENT PRIMARY KEY, created VARCHAR(30) NOT NULL, user_id INT, action VARCHAR(100) NOT NULL, detail TEXT NOT NULL",
     imports:
       "id INT AUTO_INCREMENT PRIMARY KEY, digest VARCHAR(64) UNIQUE NOT NULL, created VARCHAR(30) NOT NULL, `rows` INT NOT NULL",
+    stock_adjustments:
+      "id INT AUTO_INCREMENT PRIMARY KEY, created VARCHAR(30) NOT NULL, batch_id INT NOT NULL, user_id INT NOT NULL, operator_name VARCHAR(100) NOT NULL, reason ENUM('Damage','Expiry','Recount') NOT NULL, note VARCHAR(500) NOT NULL, delta INT NOT NULL CHECK(delta<>0), FOREIGN KEY(batch_id) REFERENCES batches(id), FOREIGN KEY(user_id) REFERENCES users(id)",
+    operation_requests:
+      "request_key VARCHAR(90) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, operation ENUM('purchase','payment','expense','adjustment') NOT NULL, user_id INT NOT NULL, fingerprint CHAR(64) NOT NULL, result_id INT NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id)",
     web_sessions:
       "token VARCHAR(64) PRIMARY KEY, user_id INT NOT NULL, csrf VARCHAR(64) NOT NULL, expires BIGINT NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id)",
     web_requests:
@@ -90,9 +94,9 @@ export async function initialize(pool) {
       connection,
       "SELECT version FROM web_meta WHERE id=1",
     );
-    if (![1, 2].includes(before.version))
+    if (![1, 2, 3].includes(before.version))
       throw new Error("Unsupported web database version");
-    if (before.version === 1) {
+    if (before.version < 3) {
       await connection.beginTransaction();
       try {
         await rows(connection, "SELECT id FROM web_lock WHERE id=1 FOR UPDATE");
@@ -121,7 +125,7 @@ export async function initialize(pool) {
               created,
               JSON.stringify({
                 format: "pharmacy-web",
-                version: 1,
+                version: before.version,
                 created,
                 data,
               }),
@@ -164,9 +168,11 @@ export async function initialize(pool) {
       connection,
       "SELECT version FROM web_meta WHERE id=1",
     );
-    if (![1, 2].includes(meta.version))
+    if (![1, 2, 3].includes(meta.version))
       throw new Error("Unsupported web database version");
-    await connection.query("UPDATE web_meta SET version=2 WHERE id=1");
+    await connection.query(
+      "UPDATE web_meta SET version=3 WHERE id=1 AND version<3",
+    );
   } finally {
     await connection.query("SELECT RELEASE_LOCK('pharmacy_web_schema')");
     connection.release();

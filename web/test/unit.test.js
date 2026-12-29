@@ -181,22 +181,26 @@ test("Excel import accepts prefixed SpreadsheetML and reports unreadable files",
   );
 });
 
-test("Stock alerts count remaining units and include today and day 90", async () => {
+test("Stock alerts use numeric SQL aggregates and keep zero counts", async () => {
   const { inventorySummary } = await import("../public/inventory.js");
-  const summary = inventorySummary(
-    [
-      { id: 1, sellable: "9", reorder: 9 },
-      { id: 2, sellable: "0", reorder: 0 },
-    ],
-    [
-      { product_id: 1, expiry: "2027-04-02", quantity: 5 },
-      { product_id: 1, expiry: "2027-04-01", quantity: 3 },
-      { product_id: 1, expiry: "2027-01-01", quantity: 1 },
-      { product_id: 1, expiry: "2026-12-31", quantity: 2 },
-      { product_id: 2, expiry: "2027-01-01", quantity: 0 },
-    ],
-    "2027-01-01",
-  );
+  const summary = inventorySummary([
+    {
+      id: 1,
+      sellable: "9",
+      reorder: 9,
+      expired: "2",
+      expiring: "4",
+      next_expiry: "2027-01-01",
+    },
+    {
+      id: 2,
+      sellable: "0",
+      reorder: 0,
+      expired: "0",
+      expiring: "0",
+      next_expiry: null,
+    },
+  ]);
   assert.deepEqual(summary.get(1), {
     low: true,
     out: false,
