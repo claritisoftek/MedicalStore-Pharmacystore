@@ -1,6 +1,6 @@
-# Current release: Pharmacy Web 1.1
+# Pharmacy Web 1.2
 
-See [PRODUCTION_1_1.md](PRODUCTION_1_1.md) for the current role matrix, product fields, import format, lifecycle actions and migration procedure; it supersedes older two-role examples below.
+Read the [medicine finder and migration guide](SMART_MEDICINE_FINDER.md) for the counter, verification, pharmacist reviews, inventory controls and reports. The [1.1 release notes](PRODUCTION_1_1.md) describe earlier changes.
 
 # Pharmacy Web — Hostinger deployment and operation
 
@@ -44,7 +44,7 @@ Official Hostinger references:
 ## Daily operation
 - **Stock** shows four counts that filter the medicine list. Counts overlap. A medicine with no sellable units also counts as low stock. The expiry column shows the next sellable expiry and the number of units expiring within 90 days or already expired. Use the same whole unit for purchase and sale prices.
 - **Suppliers and Purchases** let you create a supplier and add dated batches to a vendor bill. Enter the amount paid, save the bill and print it on A4. Saving updates inventory and payables together.
-- **Counter** accepts medicine names, SKUs and barcode scans. Press Enter to add an item. Edit quantities, choose a customer for credit, then enter any discount and cash received. Checkout uses current server prices and the earliest unexpired batches. The system records the applied payment and displays excess cash as change. F2 returns to search from Counter or Sales. F3 selects cash received. F4 fills exact cash. F5 submits a valid checkout. Clearing the cart or removing the last item resets the customer, discount and cash.
+- **Counter** accepts formula, salt, strength, manufacturer, medicine name, SKU and barcode searches. F6 opens comparison. Press Enter to add an item. Edit quantities, choose a customer for credit, then enter any discount and cash received. Checkout uses current server prices and the earliest unexpired batches. The system records the applied payment and displays excess cash as change. F2 returns to search from Counter or Sales. F3 selects cash received. F4 fills exact cash. F5 submits a valid checkout. Clearing the cart or removing the last item resets the customer, discount and cash.
 - **Customers and Suppliers** show balances and printable statements. Admins and Managers can record payments up to the outstanding amount. Cashiers can add customers and sell.
 - **Sales** lists the latest 200 records and offers receipt reprints. Cashiers see their own sales. Admins and Managers can cancel a whole sale on the same day if subsequent payments allow it. Partial and historical returns are unavailable.
 - **Expenses / Reports:** record expenses and run date-range revenue, cost of goods, operating-result and cash-movement reports. Figures use PKR paisa integers; Pakistan calendar dates are used server-side.
@@ -80,11 +80,12 @@ The Windows SQLite database and web MySQL database are **separate**. They do not
 - Browser templates escape business text. Logos are size/pixel-limited, decoded, resized and re-encoded as PNG; external logo URLs/SVG uploads are not accepted.
 - Run one application instance for in-memory login rate-limit consistency; sessions and accounting transactions themselves are database-backed. Add a shared rate-limit store before scaling to multiple independent instances.
 - Keep pinned dependencies and lockfile; run `npm ci`, `npm run build`, `npm test`, `npm audit`. Run full tests with a dedicated MySQL database name ending `_test` and `RUN_DB_TESTS=1`. Tests erase that test database's application tables, never run against production.
+- Version 4 adds the medicine finder tables, pharmacist role, sale snapshots and branch stock controls. Populated databases on versions 1–3 receive a safety snapshot. See the [upgrade procedure](SMART_MEDICINE_FINDER.md#safe-rollout).
 - Schema version 3 adds `stock_adjustments` and `operation_requests`. On startup, populated v1 and v2 databases receive a safety snapshot before the version update. Make an independent backup before upgrading, stop older workers and reload all browser tabs after deployment. Old clients without request keys cannot post bills, payments or expenses. Version 3 restores accept v1 and v2 backups with empty adjustment and retry histories. Do not run an older app against a v3 database.
 - `web/service.js`: business transaction logic. `web/db.js`: schema and connection boundary. `server.js`: authentication, routes and deployment entry. `web/public/`: responsive UI/print controls. `web/printing.js`: escaped documents. `web/test/`: Node tests. `web/browser/`: browser acceptance checks. `.github/workflows/test-web.yml`: MySQL integration and browser CI.
 
 ## Scope and acceptance limits
-Hosted app requires internet; offline Windows operation remains available in the desktop release. Multi-user browser access shares one pharmacy database (not separate tenants). There is no offline sync, pack conversion, tax/FBR integration, prescription register, partial returns or purchase amendments. Prices are generic PKR amounts. List views show the latest 200 sales, vendor bills and expenses, latest 100 audit events; date-range reports include all matching database records. Physical printers, production Hostinger runtime, clean Windows devices and customer acceptance must be verified after deployment; a GitHub CI result does not claim those checks.
+Hosted app requires internet; offline Windows operation remains available in the desktop release. Multi-user browser access shares one pharmacy database (not separate tenants). There is no offline sync, tax/FBR integration, prescription register, partial returns or purchase amendments. Prices are generic PKR amounts. List views show the latest 200 sales, vendor bills and expenses, latest 100 audit events; date-range reports include all matching database records. Physical printers, production Hostinger runtime, clean Windows devices and customer acceptance must be verified after deployment; a GitHub CI result does not claim those checks.
 
 ## API map for later changes
 

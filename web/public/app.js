@@ -1,3 +1,12 @@
+import { finderUI, status } from "./finder-ui.js";
+import { finderAdmin } from "./finder-admin.js";
+import { indexProduct, matches } from "./search.js";
+let site = 1,
+  finder,
+  finderTools,
+  words,
+  liveTimer,
+  searchTimer;
 import { inventorySummary } from "./inventory.js";
 
 const $ = (s, r = document) => r.querySelector(s),
@@ -46,6 +55,7 @@ function roleOptions() {
   return [
     ["Cashier", "Operator / Cashier"],
     ["Manager", "Manager"],
+    ...(state.user.role === "Admin" ? [["Pharmacist", "Pharmacist"]] : []),
     ["IT", "IT"],
     ...(state.user.role === "Admin" ? [["Admin", "Admin"]] : []),
   ];
@@ -74,6 +84,7 @@ async function showBatches(button) {
       "Adjusted",
       "On hand",
       "Unit cost",
+      "Location / status",
       "",
     ],
     batches.map((b) => [
@@ -86,6 +97,7 @@ async function showBatches(button) {
         ? b.quantity
         : `${b.quantity}<small class="stock-alert">Expected ${b.expected}</small>`,
       money(b.cost),
+      `<button type="button" class="info" data-controls="${b.id}">Stock controls</button><small>${e(finder.locations.find((r) => r.id === (b.rack_id || 1))?.branch)} · ${e(b.disposition || "Available")} · ${b.reserved || 0} reserved · ${b.damaged || 0} damaged</small>`,
       `<button type="button" data-adjust="${b.id}" ${b.expected !== b.quantity ? "disabled" : ""}>Adjust</button>`,
     ]),
     "No batches received.",
@@ -108,6 +120,13 @@ async function showBatches(button) {
     ${stock}<h3>Adjustment history</h3>${history}`;
   $("#close-history").onclick = () => modal.close();
   modal.oncancel = null;
+  for (const btn of modal.querySelectorAll("[data-controls]"))
+    btn.onclick = () => {
+      modal.close();
+      finderTools.hold(
+        batches.find((x) => x.id === Number(btn.dataset.controls)),
+      );
+    };
   for (const btn of modal.querySelectorAll("[data-adjust]"))
     btn.onclick = () => {
       modal.close();
@@ -437,7 +456,7 @@ async function loginScreen() {
   };
 }
 async function refresh() {
-  state = await api("/state");
+  state = await api(site === 1 ? "/state" : "/state?branch_id=" + site);
   productById = new Map();
   productByCode = new Map();
   catalogue = state.products.map((p) => {
@@ -446,13 +465,74 @@ async function refresh() {
       if (code && !productByCode.has(code.toLowerCase()))
         productByCode.set(code.toLowerCase(), p);
     }
-    return {
-      product: p,
-      search: [p.name, p.sku, p.barcode, p.brand, p.variant]
-        .join("\n")
-        .toLowerCase(),
-    };
+    return indexProduct(p);
   });
+  words = new Set(
+    catalogue.flatMap((entry) =>
+      entry.search.split(/\s+/).filter((w) => w.length >= 4),
+    ),
+  );
+  if (state.finder) {
+    const context = {
+      state,
+      e,
+      api,
+      money,
+      notice,
+      refresh,
+      table,
+      dialog,
+      field,
+      select,
+      fileBase64,
+      cartAdd: addCart,
+      acceptStock: (p) => {
+        const item = productById.get(p.id);
+        if (item.price !== p.price)
+          throw Error("Price changed. Refresh the cart.");
+        item.sellable = p.sellable;
+      },
+      chooseSite: async (id) => {
+        if (cart.length || pendingSale)
+          throw Error("Complete or clear the cart before switching branches");
+        const previous = site;
+        site = id;
+        try {
+          await refresh();
+        } catch (err) {
+          site = previous;
+          throw err;
+        }
+      },
+      addApproved: async (review) => {
+        editable();
+        if (
+          cart.some(
+            (l) =>
+              [review.requested_id, review.replacement_id].includes(
+                l.product_id,
+              ) || l.requested_id === review.requested_id,
+          )
+        )
+          throw Error(
+            "Remove those medicines from the cart before adding the approved line",
+          );
+        const item = productById.get(review.replacement_id);
+        if (item.price !== review.replacement_price)
+          throw Error("Price changed. Refresh records.");
+        cart.push({
+          product_id: review.replacement_id,
+          quantity: review.quantity,
+          requested_id: review.requested_id,
+          approval_id: review.id,
+          expected_price: item.price,
+        });
+        cartView();
+      },
+    };
+    finder = finderUI(context);
+    finderTools = finderAdmin(context, finder);
+  }
   render();
 }
 function render() {
@@ -473,27 +553,59 @@ function render() {
     : state.permissions.technical
       ? ["Administration"]
       : ["Counter", "Sales", "Customers"];
+  if (admin || state.user.role === "Pharmacist") pages.push("Medicine master");
+  if (admin) pages.push("Medicine reports");
   if (!pages.includes(page)) page = pages[0];
   root.innerHTML = `<header><div class="app-identity"><img src="/assets/pharmacy-icon.png" alt="Medicine capsule"><span>Pharmacy</span></div><div class="company"><img src="${e(p.logo || "/assets/company-default.png")}" alt="Company logo"><div><strong>${e(p.name || "Your Pharmacy")}</strong><small>${e(p.tagline || "Your health, our care")}</small></div></div><div class="account">${e(state.user.username)} · ${e(state.user.role)}<br><button data-action="password">Password</button><button data-action="logout">Sign out</button></div></header><nav aria-label="Main navigation">${pages.map((n) => `<button data-page="${n}" class="${page === n ? "active" : ""}" ${page === n ? 'aria-current="page"' : ""}>${n}</button>`).join("")}</nav><section class="workspace"><div class="intro"><div><h1>${e(page === "Counter" ? "Sales counter" : page)}</h1><p class="muted">${e({ Counter: "Scan a barcode or search by medicine, brand or SKU.", Stock: "Counts cover all medicines. Select a count to filter the list.", Purchases: "Receive stock and keep vendor bills together.", Sales: "Review and reprint your latest 200 sales.", Customers: "Keep customer accounts and receivables in view.", Suppliers: "Manage vendors and outstanding payables.", Expenses: "Record operating costs with a clear audit trail.", Reports: "Understand your sales, costs and recorded cash movement.", Administration: "Manage your company, team and business data." }[page])}</p></div><div class="tag">${e(state.today)} · PKR</div></div><div id="page-content"></div></section><footer class="foot">Pharmacy Web · Shared online database · <button data-action="refresh">Refresh records</button></footer>`;
   renderPage();
 }
 function renderPage() {
+  clearInterval(liveTimer);
+  clearTimeout(searchTimer);
   const node = $("#page-content");
+  if (page === "Medicine master") return finderTools.master(node);
+  if (page === "Medicine reports") return finderTools.reports(node);
   if (page === "Counter") {
     searchIndex = 0;
-    node.innerHTML = `<div class="counter"><section><h2>Find a medicine</h2><form id="search-form" class="search"><label class="muted" for="search">Use ↑ ↓ to select, Tab for quantity and Enter to add</label><input id="search" placeholder="Search or scan a medicine…" autocomplete="off"></form><div id="medicines"></div></section><aside class="cart" id="current-sale"><h2>Current sale <small id="cart-count"></small></h2>${select("customer", "Customer", [["", "Walk-in customer"], ...partyOptions("Customer")])}<div class="cart-lines" id="cart-lines"></div><div class="payment"><div class="pair"><span>Subtotal</span><strong id="subtotal"></strong></div><div class="two">${field("discount", "Discount (PKR)", "0", "number", 'min="0" step="0.01"')}${field("tender", "Cash received (PKR)", "0", "number", 'min="0" step="0.01"')}</div><button data-action="exact-cash">Exact cash</button><p id="payment-validation" class="error hidden" role="alert"></p><div class="pair total"><span>Total</span><span id="total"></span></div><div class="pair"><span>Change / balance</span><strong id="change"></strong></div><p class="error hidden" id="checkout-error" role="alert"></p><button class="primary" data-action="checkout">${icon("credit-card-white")} Complete sale · F5</button><button data-action="clear-cart">Clear cart</button></div></aside></div><a href="#current-sale" id="mobile-cart-link" class="button primary hidden">Review sale</a>`;
+    node.innerHTML = `<div class="counter"><section><h2>Smart medicine finder</h2><form id="search-form" class="search"><label class="muted" for="search">Use ↑ ↓ to select, Tab for quantity and Enter to add</label><input id="search" placeholder="Search or scan a medicine…" autocomplete="off"></form><div id="medicines"></div></section><aside class="cart" id="current-sale"><h2>Current sale <small id="cart-count"></small></h2>${select("customer", "Customer", [["", "Walk-in customer"], ...partyOptions("Customer")])}<div class="cart-lines" id="cart-lines"></div><div class="payment"><div class="pair"><span>Subtotal</span><strong id="subtotal"></strong></div><div class="two">${field("discount", "Discount (PKR)", "0", "number", 'min="0" step="0.01"')}${field("tender", "Cash received (PKR)", "0", "number", 'min="0" step="0.01"')}</div><button data-action="exact-cash">Exact cash</button><p id="payment-validation" class="error hidden" role="alert"></p><div class="pair total"><span>Total</span><span id="total"></span></div><div class="pair"><span>Change / balance</span><strong id="change"></strong></div><p class="error hidden" id="checkout-error" role="alert"></p><button class="primary" data-action="checkout">${icon("credit-card-white")} Complete sale · F5</button><button data-action="clear-cart">Clear cart</button></div></aside></div><a href="#current-sale" id="mobile-cart-link" class="button primary hidden">Review sale</a>`;
     $(".intro p").innerHTML =
-      `<span class="shortcuts"><span><kbd>F2</kbd> Search</span><span><kbd>F3</kbd> Cash received</span><span><kbd>F4</kbd> Exact cash</span><span><kbd>F5</kbd> Complete sale</span></span>`;
+      `<span class="shortcuts"><span><kbd>F2</kbd> Search</span><span><kbd>F3</kbd> Cash received</span><span><kbd>F4</kbd> Exact cash</span><span><kbd>F5</kbd> Complete sale</span><span><kbd>F6</kbd> Compare</span></span>`;
     $("#search").setAttribute("aria-keyshortcuts", "F2");
     $("[name=tender]").setAttribute("aria-keyshortcuts", "F3");
     $("[data-action=exact-cash]").setAttribute("aria-keyshortcuts", "F4");
     $("[data-action=checkout]").setAttribute("aria-keyshortcuts", "F5");
+    finder.controls();
+    liveTimer = setInterval(checkAvailability, 10000);
     $("#search").oninput = () => {
+      finder.dismiss();
       searchIndex = 0;
       medicineTable();
+      clearTimeout(searchTimer);
+      const results = document.querySelectorAll("[data-result]");
+      const exact = productByCode.get($("#search").value.trim().toLowerCase());
+      const selected =
+        exact ||
+        (results.length === 1
+          ? productById.get(Number(results[0].dataset.result))
+          : null);
+      if (selected && Number(selected.sellable) === 0)
+        searchTimer = setTimeout(
+          () => finder.compare(selected.id, 1, true),
+          350,
+        );
     };
     $("#search").onkeydown = (ev) => {
+      if (ev.key === "F6" || ev.key === "Enter") clearTimeout(searchTimer);
       const results = [...document.querySelectorAll("[data-result]")];
+      if (ev.key === "F6" && results[searchIndex]) {
+        ev.preventDefault();
+        const target = results[searchIndex];
+        finder.compare(
+          Number(target.dataset.result),
+          Number(target.querySelector("input").value),
+          true,
+        );
+      }
       if (["ArrowDown", "ArrowUp"].includes(ev.key)) {
         ev.preventDefault();
         searchIndex = Math.max(
@@ -515,10 +627,20 @@ function renderPage() {
     };
     $("#search-form").onsubmit = (ev) => {
       ev.preventDefault();
+      clearTimeout(searchTimer);
       const q = $("#search").value.trim().toLowerCase(),
         found = productByCode.get(q);
-      if (found && searchIndex === 0) addCart(found.id);
-      else {
+      if (found && searchIndex === 0) {
+        if (Number(found.sellable) <= 0) finder.compare(found.id, 1, true);
+        else if (finder.filters().form || finder.filters().strength) {
+          if (
+            document.querySelector("[data-result]")?.dataset.result ===
+            String(found.id)
+          )
+            addCart(found.id);
+          else notice("Scanned item is outside the current filters");
+        } else addCart(found.id);
+      } else {
         const result = document.querySelectorAll("[data-result]")[searchIndex];
         if (result)
           addCart(
@@ -555,6 +677,14 @@ function renderPage() {
         ["metadata", "Missing product details"],
       ],
     )}</div><div id="stock-results"></div>`;
+    node
+      .querySelector(".toolbar")
+      .insertAdjacentHTML(
+        "beforeend",
+        finder.picker() + '<button id="new-rack">Add rack</button>',
+      );
+    finder.initSite();
+    $("#new-rack").onclick = finderTools.location;
     stockPage = 1;
     for (const button of node.querySelectorAll("[data-stock-filter]"))
       button.onclick = () => {
@@ -689,7 +819,7 @@ function renderPage() {
         e(u.username),
         e(u.role),
         u.active ? "Yes" : "No",
-        state.user.role === "Admin" || u.role !== "Admin"
+        state.user.role === "Admin" || !["Admin", "Pharmacist"].includes(u.role)
           ? `<button data-action="edit-user" data-id="${u.id}">Manage</button>`
           : "Admin managed",
       ]),
@@ -713,23 +843,15 @@ const resultSize = 40;
 function medicineTable(limit = resultSize) {
   const q = $("#search").value.trim().toLowerCase();
   const exact = productByCode.get(q);
-  const list = exact ? [exact] : [];
-  let more = false;
-  for (const { product, search } of catalogue) {
-    if (product === exact || !search.includes(q)) continue;
-    if (list.length === limit) {
-      more = true;
-      break;
-    }
-    list.push(product);
-  }
+  const { list, more } = matches(catalogue, q, exact, finder.filters(), limit);
+  finder.searched(q, list, words);
   $("#medicines").innerHTML = table(
     ["Medicine", "Available", "Price", ""],
     list.map((p) => [
-      `${icon("pill", "pill-icon")} <strong>${e(p.name)}</strong><small>${e(p.sku)} · ${e(p.category || "Medicine")}</small>${productDetails(p)}`,
-      `${p.sellable}<small class="${p.sellable <= p.reorder ? "stock-alert" : ""}">${p.sellable <= p.reorder ? "Low stock" : "In stock"}</small>`,
+      `${icon("pill", "pill-icon")} <strong>${e(p.name)}</strong><small>${e(p.sku)} · ${e(p.category || "Medicine")}</small>${productDetails(p)}<small>${e(p.spec?.composition)} ${e(p.spec?.manufacturer)} ${e(p.spec?.form)}</small><button class="compare-link" data-compare="${p.id}">Compare · F6</button>`,
+      status(p),
       money(p.price),
-      `<div class="search-add" data-result="${p.id}"><input type="number" min="1" max="${p.sellable}" step="1" value="1" aria-label="Add quantity for ${e(p.name)}"><button class="primary" data-action="add" data-id="${p.id}" ${p.sellable < 1 ? "disabled" : ""}>+ Add</button></div>`,
+      `<div class="search-add" data-result="${p.id}"><input type="number" min="1" max="${p.sellable}" step="1" value="1" aria-label="Add quantity for ${e(p.name)}"><button class="primary" data-action="add" data-id="${p.id}" >${Number(p.sellable) > 0 ? "+ Add" : "Check alternatives"}</button></div>`,
     ]),
     "No medicines found. Admin or Manager can add medicines and receive stock.",
   );
@@ -753,7 +875,62 @@ function medicineTable(limit = resultSize) {
         );
       }
     };
+  for (const b of document.querySelectorAll("[data-compare]"))
+    b.onclick = () => {
+      clearTimeout(searchTimer);
+      finder.compare(
+        Number(b.dataset.compare),
+        Number(b.closest("tr").querySelector("input").value),
+        true,
+      );
+    };
+  for (const input of document.querySelectorAll("[data-result] input"))
+    input.oninput = () => {
+      const p = productById.get(
+        Number(input.closest("[data-result]").dataset.result),
+      );
+      clearTimeout(searchTimer);
+      if (Number(input.value) > Number(p.sellable))
+        searchTimer = setTimeout(
+          () => finder.compare(p.id, Number(input.value), true),
+          250,
+        );
+    };
   markSearchResult();
+}
+async function checkAvailability() {
+  if (document.hidden || !state || !$("#medicines") || pendingSale) return;
+  finder
+    .refreshPanel()
+    .catch(() => notice("Refresh comparison to check current stock."));
+  const ids = [...document.querySelectorAll("[data-result]")]
+    .map((n) => n.dataset.result)
+    .slice(0, 100);
+  if (!ids.length) return;
+  const active = state;
+  try {
+    const updated = await api(
+      "/finder/availability?branch_id=" + site + "&ids=" + ids.join(","),
+    );
+    if (active !== state || !$("#medicines")) return;
+    for (const item of updated) {
+      const p = productById.get(item.id);
+      if (p.price !== item.price) {
+        notice("Price changed. Refresh records before checkout.");
+        continue;
+      }
+      p.sellable = item.sellable;
+      const row = document.querySelector('[data-result="' + item.id + '"]');
+      if (row) {
+        row.closest("tr").cells[1].innerHTML = status(p);
+        row.querySelector("input").max = p.sellable;
+        row.querySelector("button").textContent =
+          Number(p.sellable) > 0 ? "+ Add" : "Check alternatives";
+      }
+    }
+  } catch {
+    notice("Cannot refresh availability. Check connection.");
+  }
 }
 function editable() {
   if (pendingSale)
@@ -770,10 +947,25 @@ function addCart(id, quantity = 1) {
       q = (line?.quantity || 0) + quantity;
     if (!Number.isInteger(quantity) || quantity < 1)
       throw Error("Enter a positive whole quantity");
-    if (q > p.sellable) throw Error("No more sellable stock available");
+    if (cart.some((l) => l.requested_id === id))
+      throw Error("Remove the approved replacement first.");
+    if (line?.approval_id)
+      throw Error("Approved quantity is fixed. Request another review.");
+    if (q > p.sellable) {
+      finder.compare(id, q, true);
+      return;
+    }
+    const term = $("#search").value.trim() || p.name;
+    api("/finder/events", {
+      term: term.slice(0, 160),
+      product_id: id,
+      branch_id: site,
+      unavailable: false,
+    }).catch(() => {});
     if (line) line.quantity = q;
-    else cart.push({ product_id: id, quantity });
+    else cart.push({ product_id: id, quantity, expected_price: p.price });
     cartView();
+    finder.dismiss();
     $("#search").value = "";
     searchIndex = 0;
     medicineTable();
@@ -803,7 +995,7 @@ function cartView() {
     ? cart
         .map((l) => {
           const p = productById.get(l.product_id);
-          return `<div class="cart-line"><div><strong>${e(p?.name || "Unavailable medicine")}</strong><small>${money(p?.price || 0)} per unit</small></div><strong>${money((p?.price || 0) * l.quantity)}</strong><div class="quantity"><button data-action="quantity" data-id="${l.product_id}" data-step="-1" aria-label="Decrease quantity">−</button><input aria-label="Quantity for ${e(p?.name)}" data-quantity="${l.product_id}" type="number" min="1" step="1" value="${l.quantity}"><button data-action="quantity" data-id="${l.product_id}" data-step="1" aria-label="Increase quantity">+</button><button class="remove" data-action="remove" data-id="${l.product_id}">Remove</button></div></div>`;
+          return `<div class="cart-line"><div><strong>${e(p?.name || "Unavailable medicine")}</strong>${l.approval_id ? `<small>Approved #${l.approval_id} for ${e(productById.get(l.requested_id)?.name)} · fixed quantity</small>` : ""}<small>${money(p?.price || 0)} per unit</small></div><strong>${money((p?.price || 0) * l.quantity)}</strong><div class="quantity"><button data-action="quantity" data-id="${l.product_id}" data-step="-1" aria-label="Decrease quantity">−</button><input aria-label="Quantity for ${e(p?.name)}" data-quantity="${l.product_id}" ${l.approval_id ? "readonly" : ""} type="number" min="1" step="1" value="${l.quantity}"><button data-action="quantity" data-id="${l.product_id}" data-step="1" aria-label="Increase quantity">+</button><button class="remove" data-action="remove" data-id="${l.product_id}">Remove</button></div></div>`;
         })
         .join("")
     : '<div class="empty"><img src="/assets/icons/pill.png" alt=""><p>Your cart is ready.<br>Add a medicine to begin.</p></div>';
@@ -814,6 +1006,9 @@ function cartView() {
         const q = Number(input.value),
           id = Number(input.dataset.quantity),
           p = productById.get(id);
+        if (cart.find((l) => l.product_id === id)?.approval_id)
+          throw Error("Approved quantity is fixed");
+        if (q > p.sellable) finder.compare(id, q, true);
         if (!Number.isInteger(q) || q < 1 || q > p.sellable)
           throw Error("Enter a whole quantity within available stock");
         cart.find((l) => l.product_id === id).quantity = q;
@@ -881,6 +1076,7 @@ async function checkout() {
     requestKey = requestKey || crypto.randomUUID();
     pendingSale = {
       request_key: requestKey,
+      branch_id: site,
       expected_subtotal: summary.subtotal,
       lines: cart.map((l) => ({ ...l })),
       customer_id: $("[name=customer]").value || null,
@@ -1008,6 +1204,9 @@ const actions = {
     const l = cart.find((l) => l.product_id === Number(b.dataset.id)),
       p = productById.get(l.product_id),
       q = l.quantity + Number(b.dataset.step);
+    if (l.approval_id)
+      throw Error("Approved quantity is fixed. Request another review.");
+    if (q > p.sellable) finder.compare(p.id, q, true);
     if (q < 1 || q > p.sellable)
       throw Error("Quantity is outside available stock");
     l.quantity = q;
@@ -1238,6 +1437,15 @@ const actions = {
     dialog(
       "New vendor bill",
       select("supplier_id", "Supplier", partyOptions("Supplier")) +
+        select(
+          "rack_id",
+          "Receive at branch / warehouse / rack / shelf",
+          finder.locations.map((r) => [
+            r.id,
+            [r.branch, r.warehouse, r.rack, r.shelf].join(" / "),
+          ]),
+          finder.locations.find((r) => r.branch_id === site)?.id,
+        ) +
         field(
           "reference",
           "Vendor bill reference",
@@ -1268,6 +1476,7 @@ const actions = {
         return;
       }
       purchaseLines.push({
+        rack_id: Number(v.rack_id),
         product_id: v.product_id,
         quantity: v.quantity,
         cost: v.cost,
@@ -1350,10 +1559,16 @@ const actions = {
 };
 function purchaseView() {
   $("#purchase-lines").innerHTML = table(
-    ["Medicine", "Batch / expiry", "Qty", "Cost", ""],
+    ["Medicine", "Batch / expiry", "Location", "Qty", "Cost", ""],
     purchaseLines.map((l, i) => [
       e(state.products.find((p) => p.id === Number(l.product_id))?.name),
       `${e(l.batch)} / ${e(l.expiry)}`,
+      e(
+        finder.locations
+          .filter((r) => r.id === l.rack_id)
+          .map((r) => [r.branch, r.warehouse, r.rack, r.shelf].join(" / "))
+          .join(""),
+      ),
       e(l.quantity),
       e(l.cost),
       `<button type="button" data-purchase-remove="${i}">Remove</button>`,

@@ -1,3 +1,5 @@
+import { registerFinder, finderState } from "./web/finder-routes.js";
+import { branch } from "./web/finder.js";
 import express from "express";
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
@@ -149,7 +151,7 @@ export async function createApp(pool, env = process.env) {
       ? next()
       : res.status(403).json({ error: "IT access required" });
   const counter = (req, res, next) =>
-    ["Admin", "Manager", "Cashier"].includes(req.user.role)
+    ["Admin", "Manager", "Cashier", "Pharmacist"].includes(req.user.role)
       ? next()
       : res.status(403).json({ error: "Counter access required" });
   app.get("/api/me", (req, res) =>
@@ -178,12 +180,14 @@ export async function createApp(pool, env = process.env) {
     });
     res.json({ ok: true });
   });
+  registerFinder(app, svc, business, counter);
   app.get("/api/state", async (req, res) => {
     const isAdmin = ["Admin", "Manager"].includes(req.user.role);
     const isIT = ["Admin", "IT"].includes(req.user.role);
-    const today = day();
+    const today = day(),
+      site = await branch(pool, req.query.branch_id);
     const [products, parties, profile, sales] = await Promise.all([
-      req.user.role === "IT" ? [] : svc.inventory(today, isAdmin),
+      req.user.role === "IT" ? [] : svc.inventory(today, isAdmin, site),
       req.user.role === "IT" ? [] : svc.parties(),
       rows(pool, "SELECT * FROM settings"),
       req.user.role === "IT"
@@ -203,6 +207,8 @@ export async function createApp(pool, env = process.env) {
         restore: req.user.role === "Admin",
       },
       today,
+      finder:
+        req.user.role === "IT" ? null : await finderState(pool, req.user, site),
       products,
       parties: parties.filter((p) => isAdmin || p.kind === "Customer"),
       profile: Object.fromEntries(profile.map((p) => [p.key, p.value])),
@@ -295,11 +301,12 @@ export async function createApp(pool, env = process.env) {
     const name = text(req.body.username, 100),
       role = req.body.role;
     assert(
-      name && ["Admin", "Cashier", "Manager", "IT"].includes(role),
+      name &&
+        ["Admin", "Cashier", "Manager", "IT", "Pharmacist"].includes(role),
       "Username and role required",
     );
     assert(
-      req.user.role === "Admin" || role !== "Admin",
+      req.user.role === "Admin" || !["Admin", "Pharmacist"].includes(role),
       "Only Admin can create Admin accounts",
     );
     const hash = passwordHash(req.body.password);

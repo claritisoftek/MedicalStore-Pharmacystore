@@ -24,7 +24,7 @@ test(
       await rows(pool, `DELETE FROM \`${table}\``);
     await rows(pool, "DELETE FROM web_backups");
     await t.test(
-      "Versions 1 and 2 migrate once with safety snapshots",
+      "Versions 1, 2 and 3 migrate once with safety snapshots",
       async () => {
         await pool.query(
           "ALTER TABLE products DROP COLUMN brand, DROP COLUMN prescription, DROP COLUMN variant",
@@ -64,11 +64,14 @@ test(
         await rows(pool, "UPDATE web_meta SET version=2");
         await initialize(pool);
         await initialize(pool);
+        await rows(pool, "UPDATE web_meta SET version=3");
+        await initialize(pool);
+        await initialize(pool);
         assert.equal(
           (await rows(pool, "SELECT version FROM web_meta"))[0].version,
-          3,
+          4,
         );
-        assert.equal((await rows(pool, "SELECT * FROM web_backups")).length, 2);
+        assert.equal((await rows(pool, "SELECT * FROM web_backups")).length, 3);
         assert.equal(
           (await rows(pool, "SELECT sku FROM products"))[0].sku,
           "LEGACY",
@@ -969,7 +972,7 @@ test(
         "Invalid restore rolls back; valid restore retains safety backup and signs out",
         async () => {
           const backup = (await request("/api/backup")).body;
-          assert.equal(backup.version, 3);
+          assert.equal(backup.version, 4);
           assert.equal(backup.data.stock_adjustments.length, 3);
           const badStock = structuredClone(backup);
           badStock.data.stock_adjustments[0].delta--;
